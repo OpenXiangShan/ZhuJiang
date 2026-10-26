@@ -630,6 +630,11 @@ class Commit(implicit p: Parameters) extends DJModule {
         val pfDMT       = isPrefetch && path === ReqPerfPath.DMT
         val pfDCT       = isPrefetch && path === ReqPerfPath.DCT
         val pfNonDMT    = isPrefetch && path === ReqPerfPath.NON_DMT
+        val isHermes     = isPrefetch && sample.trace.opcode === PrefetchTgt
+        val hermesHit    = isHermes && path === ReqPerfPath.HIT
+        val hermesDMT    = isHermes && path === ReqPerfPath.DMT
+        val hermesDCT    = isHermes && path === ReqPerfPath.DCT
+        val hermesNonDMT = isHermes && path === ReqPerfPath.NON_DMT
 
         Seq(
             "zj_hn_req_read_hit_total"             -> readHit,
@@ -643,6 +648,13 @@ class Commit(implicit p: Parameters) extends DJModule {
         ).foreach { case (name, enable) =>
             ZJPerf.distribution(name, sample.totalLatency, enable, ReqPerf.TotalLatencyRanges, includeMinMax = false)
         }
+        ZJPerf.distribution(
+            "zj_hn_hermes_total_latency",
+            sample.totalLatency,
+            isHermes,
+            ReqPerf.TotalLatencyRanges,
+            includeMinMax = false
+        )
 
         val opcode          = sample.trace.opcode
         val knownReadOpcode = opcode === ReadNoSnp || opcode === ReadOnce || opcode === ReadNotSharedDirty || opcode === ReadUnique
@@ -651,6 +663,11 @@ class Commit(implicit p: Parameters) extends DJModule {
 
         ZJPerf.accumulate(
             Seq(
+                ("zj_hn_hermes_completed", isHermes),
+                ("zj_hn_hermes_l3_hit", hermesHit),
+                ("zj_hn_hermes_ddr_dmt_completed", hermesDMT),
+                ("zj_hn_hermes_dct_completed", hermesDCT),
+                ("zj_hn_hermes_nondmt_completed", hermesNonDMT),
                 ("zj_hn_req_opcode_readnosnp_completed", isRead && opcode === ReadNoSnp),
                 ("zj_hn_req_opcode_readonce_completed", isRead && opcode === ReadOnce),
                 ("zj_hn_req_opcode_readnsd_completed", isRead && opcode === ReadNotSharedDirty),
@@ -662,9 +679,10 @@ class Commit(implicit p: Parameters) extends DJModule {
                 ("zj_hn_req_opcode_writecleanfull_completed", isWrite && opcode === WriteCleanFull),
                 ("zj_hn_req_opcode_writeevictorevict_completed", isWrite && opcode === WriteEvictOrEvict),
                 ("zj_hn_req_opcode_stashonceshared_completed", isPrefetch && opcode === StashOnceShared),
+                ("zj_hn_req_opcode_prefetchtgt_completed", isPrefetch && opcode === PrefetchTgt),
                 ("zj_hn_req_read_other_opcode_completed", isRead && !knownReadOpcode),
                 ("zj_hn_req_write_other_opcode_completed", isWrite && !knownWriteOpcode),
-                ("zj_hn_req_prefetch_other_opcode_completed", isPrefetch && opcode =/= StashOnceShared),
+                ("zj_hn_req_prefetch_other_opcode_completed", isPrefetch && opcode =/= StashOnceShared && opcode =/= PrefetchTgt),
                 ("zj_hn_req_illegal_write_dmt_completed", writeDMT),
                 ("zj_hn_req_illegal_write_dct_completed", writeDCT),
                 ("zj_hn_req_illegal_prefetch_dmt_completed", pfDMT),

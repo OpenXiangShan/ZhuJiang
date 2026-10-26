@@ -14,6 +14,7 @@ import xs.utils.mbist.MbistInterface
 import xs.utils.sram.{SramCtrlBundle, SramHelper}
 import zhujiang.chi.FlitHelper.{connIcn, hwaConn}
 import zhujiang.chi._
+import zhujiang.chi.ReqOpcode.PrefetchTgt
 import zhujiang.perf.ZJPerf
 import zhujiang.utils.DoubleCounterClockGate
 import zhujiang.{ZJDftWires, ZJRawModule}
@@ -110,6 +111,30 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
         dontTouch(friendsHitVec)
 
         val srcId = Mux1H(friendsHitVec, io.nids)
+
+        if (chn == "ERQ" && mems.nonEmpty) {
+            val erq        = txBd.bits.asTypeOf(new HReqFlit)
+            val hermesReq  = erq.Opcode === PrefetchTgt
+            val hermesFire = txBd.fire && hermesReq
+            ZJPerf.accumulate(
+                Seq(
+                    ("zj_ddr_hermes_present", txBd.valid && hermesReq),
+                    ("zj_ddr_hermes_stall", txBd.valid && hermesReq && !txBd.ready),
+                    ("zj_ddr_hermes_accepted", hermesFire),
+                    ("zj_ddr_hermes_source_stream", hermesFire && erq.RSVDC === 0.U),
+                    ("zj_ddr_hermes_source_stride", hermesFire && erq.RSVDC === 1.U),
+                    ("zj_ddr_hermes_source_berti", hermesFire && erq.RSVDC === 2.U),
+                    ("zj_ddr_hermes_source_sms", hermesFire && erq.RSVDC === 3.U),
+                    ("zj_ddr_hermes_source_nl", hermesFire && erq.RSVDC === 4.U),
+                    ("zj_ddr_hermes_source_vbop", hermesFire && erq.RSVDC === 5.U),
+                    ("zj_ddr_hermes_source_pbop", hermesFire && erq.RSVDC === 6.U),
+                    ("zj_ddr_hermes_source_tp", hermesFire && erq.RSVDC === 7.U),
+                    ("zj_ddr_hermes_source_cdp", hermesFire && erq.RSVDC === 8.U),
+                    ("zj_ddr_hermes_source_demand", hermesFire && erq.RSVDC === 9.U),
+                    ("zj_ddr_hermes_source_unknown", hermesFire && erq.RSVDC === 15.U)
+                )
+            )
+        }
 
         val txd = if (chn == "ERQ" && mems.nonEmpty) {
             val ori   = txBd.bits.asTypeOf(new HReqFlit)

@@ -90,7 +90,7 @@ object ReqPerf {
 
     def family(opcode: UInt, isRead: Bool, isWrite: Bool): UInt = {
         Mux(
-            opcode === ReqOpcode.StashOnceShared,
+            opcode === ReqOpcode.StashOnceShared || opcode === ReqOpcode.PrefetchTgt,
             ReqPerfFamily.PREFETCH,
             Mux(isRead, ReqPerfFamily.READ, Mux(isWrite, ReqPerfFamily.WRITE, ReqPerfFamily.NONE))
         )
