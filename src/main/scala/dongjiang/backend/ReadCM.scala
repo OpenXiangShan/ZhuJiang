@@ -83,6 +83,7 @@ class ReadEntry(implicit p: Parameters) extends DJModule {
     io.txReq.bits.Addr            := DontCare
     io.txReq.bits.Size            := reg.task.chi.size
     io.txReq.bits.Opcode          := reg.task.chi.opcode
+    io.txReq.bits.RSVDC           := reg.task.chi.reqSourceCode
     io.txReq.bits.ReturnTxnID.get := Mux(reg.task.doDMT, reg.task.chi.txnID, reg.task.hnTxnID)
     io.txReq.bits.ReturnNID.get   := Mux(reg.task.doDMT, reg.task.chi.nodeId, Fill(io.txReq.bits.ReturnNID.get.getWidth, 1.U))
     io.txReq.bits.TxnID           := reg.task.hnTxnID

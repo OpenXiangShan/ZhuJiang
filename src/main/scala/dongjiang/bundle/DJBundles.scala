@@ -137,6 +137,7 @@ trait HasChi { this: DJBundle with HasNodeId with HasChiChannel with HasChiOp wi
 
     val txnID            = UInt(ChiTxnIdBits.W)
     val perfIngressCycle = Option.when(ZJPerf.enabled)(UInt(64.W))
+    val reqSourceCode    = UInt(4.W)
     val memAttr          = new MemAttr()
     val size             = UInt(3.W)
 
