@@ -42,7 +42,6 @@ class ReqToChiTask(implicit p: Parameters) extends DJModule {
     task.chi.channel := REQ
     task.chi.opcode  := req.Opcode
     task.chi.txnID   := req.TxnID
-    task.chi.reqSourceCode := req.RSVDC
     task.chi.perfIngressCycle.foreach(_ := io.perfIngressCycle.get)
 
     task.chi.order      := req.Order
@@ -94,7 +93,6 @@ class SnpToChiTask(implicit p: Parameters) extends DJModule {
     task.chi.channel := SNP
     task.chi.opcode  := snp.Opcode
     task.chi.txnID   := snp.TxnID
-    task.chi.reqSourceCode := 0.U
     task.chi.perfIngressCycle.foreach(_ := 0.U)
 
     task.chi.order      := DontCare

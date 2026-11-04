@@ -15,7 +15,7 @@ import dongjiang.frontend.decode.{CommitCode, Operations}
 import xs.utils.queue.FastQueue
 import xs.utils.GTimer
 import zhujiang.perf.ZJPerf
-import zhujiang.chi.ReqOpcode.{PrefetchTgt, StashOnceShared}
+import zhujiang.chi.ReqOpcode.StashOnceShared
 
 class Frontend(isTop: Boolean = false, perfBankId: Int = -1)(implicit p: Parameters) extends DJModule {
     override def isTopModule: Boolean = isTop
@@ -177,15 +177,6 @@ class Frontend(isTop: Boolean = false, perfBankId: Int = -1)(implicit p: Paramet
     decode.io.task_s2.valid := pipe.io.deq.valid
     decode.io.task_s2.bits  := pipe.io.deq.bits
     decode.io.respDir_s3    := io.respDir
-
-    ZJPerf.accumulate(
-        Seq(
-            ("zj_hn_hermes_received", io.rxReq.fire && io.rxReq.bits.Opcode === PrefetchTgt),
-            ("zj_hn_hermes_hpr_received", io.rxHpr.fire && io.rxHpr.bits.Opcode === PrefetchTgt),
-            ("zj_hn_hermes_task_accepted", req2Task.io.chiTask.fire && req2Task.io.chiTask.bits.chi.reqIs(PrefetchTgt)),
-            ("zj_hn_hermes_block_accepted", block.io.chiTask_s0.valid && block.io.chiTask_s0.bits.chi.reqIs(PrefetchTgt))
-        )
-    )
 
     HardwareAssertion.placePipe(2)
 }

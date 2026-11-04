@@ -78,14 +78,42 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
     hnx.io.ramPwrCtl.ret        := false.B
     hnx.io.ramPwrCtl.stop       := false.B
 
+    // PrefetchTgt is a request-only RN-to-SN hint. Convert the physical
+    // REQ/HPR ring to ERQ without allocating any DongJiang transaction.
+    private val requestChannels = nodes.head.ejects.filter(c => c == "REQ" || (c == "HPR" && hasHprRing))
+    private val hermesArb = Module(new Arbiter(new HReqFlit, requestChannels.size))
+    private val hermesQueue = Module(new Queue(new HReqFlit, entries = 8))
+    hermesQueue.io.enq <> hermesArb.io.out
+
     for (chn <- nodes.head.ejects.filterNot(_ == "DBG").filterNot(n => n == "HPR" && !hasHprRing)) {
         val rxSeq = hnxLans.map(_.tx.bundleMap(chn))
+        val incoming = Wire(Decoupled(rxSeq.head.bits.cloneType))
         if (rxSeq.size == 1) {
-            hnx.io.lan.rx.bundleMap(chn) <> rxSeq.head
+            incoming <> rxSeq.head
         } else {
             val arb = ResetRRArbiter(rxSeq.head.bits.cloneType, rxSeq.size)
             arb.io.in.zip(rxSeq).foreach({ case (a, b) => a <> b })
-            hnx.io.lan.rx.bundleMap(chn) <> arb.io.out
+            incoming <> arb.io.out
+        }
+        val homeInput = hnx.io.lan.rx.bundleMap(chn)
+        if (requestChannels.contains(chn)) {
+            val req = incoming.bits.asTypeOf(new RReqFlit)
+            val isHermes = req.Opcode === PrefetchTgt
+            val bypass = hermesArb.io.in(requestChannels.indexOf(chn))
+            bypass.valid := incoming.valid && isHermes
+            bypass.bits := 0.U.asTypeOf(new HReqFlit)
+            for ((name, field) <- req.elements) {
+                bypass.bits.elements(name) := field
+            }
+            bypass.bits.TxnID := 0.U
+            bypass.bits.ExpCompAck := false.B
+            bypass.bits.ReturnNID.get := 0.U
+            bypass.bits.ReturnTxnID.get := 0.U
+            homeInput.valid := incoming.valid && !isHermes
+            homeInput.bits := incoming.bits
+            incoming.ready := Mux(isHermes, bypass.ready, homeInput.ready)
+        } else {
+            homeInput <> incoming
         }
     }
     private val erqTgt = Wire(UInt(niw.W))
@@ -93,7 +121,18 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
     private val mems = zjParams.island.filter(n => n.nodeType == NodeType.S)
     for (chn <- nodes.head.injects.filterNot(_ == "DBG").filterNot(n => n == "HPR" && !hasHprRing)) {
         val txBdSeq = hnxLans.map(_.rx.bundleMap(chn))
-        val txBd    = hnx.io.lan.tx.bundleMap(chn)
+        val homeOutput = hnx.io.lan.tx.bundleMap(chn)
+        val txBd = Wire(Decoupled(homeOutput.bits.cloneType))
+        if (chn == "ERQ") {
+            val arb = ResetRRArbiter(homeOutput.bits.cloneType, 2)
+            arb.io.in(0) <> homeOutput
+            arb.io.in(1).valid := hermesQueue.io.deq.valid
+            arb.io.in(1).bits := hermesQueue.io.deq.bits.asTypeOf(homeOutput.bits)
+            hermesQueue.io.deq.ready := arb.io.in(1).ready
+            txBd <> arb.io.out
+        } else {
+            txBd <> homeOutput
+        }
         val tgt = if (chn == "ERQ" && mems.nonEmpty) {
             val addr     = txBd.bits.asTypeOf(new HReqFlit).Addr.asTypeOf(new ReqAddrBundle)
             val memSelOH = mems.map(m => m.addrCheck(addr, io.ci))
@@ -111,30 +150,6 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
         dontTouch(friendsHitVec)
 
         val srcId = Mux1H(friendsHitVec, io.nids)
-
-        if (chn == "ERQ" && mems.nonEmpty) {
-            val erq        = txBd.bits.asTypeOf(new HReqFlit)
-            val hermesReq  = erq.Opcode === PrefetchTgt
-            val hermesFire = txBd.fire && hermesReq
-            ZJPerf.accumulate(
-                Seq(
-                    ("zj_ddr_hermes_present", txBd.valid && hermesReq),
-                    ("zj_ddr_hermes_stall", txBd.valid && hermesReq && !txBd.ready),
-                    ("zj_ddr_hermes_accepted", hermesFire),
-                    ("zj_ddr_hermes_source_stream", hermesFire && erq.RSVDC === 0.U),
-                    ("zj_ddr_hermes_source_stride", hermesFire && erq.RSVDC === 1.U),
-                    ("zj_ddr_hermes_source_berti", hermesFire && erq.RSVDC === 2.U),
-                    ("zj_ddr_hermes_source_sms", hermesFire && erq.RSVDC === 3.U),
-                    ("zj_ddr_hermes_source_nl", hermesFire && erq.RSVDC === 4.U),
-                    ("zj_ddr_hermes_source_vbop", hermesFire && erq.RSVDC === 5.U),
-                    ("zj_ddr_hermes_source_pbop", hermesFire && erq.RSVDC === 6.U),
-                    ("zj_ddr_hermes_source_tp", hermesFire && erq.RSVDC === 7.U),
-                    ("zj_ddr_hermes_source_cdp", hermesFire && erq.RSVDC === 8.U),
-                    ("zj_ddr_hermes_source_demand", hermesFire && erq.RSVDC === 9.U),
-                    ("zj_ddr_hermes_source_unknown", hermesFire && erq.RSVDC === 15.U)
-                )
-            )
-        }
 
         val txd = if (chn == "ERQ" && mems.nonEmpty) {
             val ori   = txBd.bits.asTypeOf(new HReqFlit)

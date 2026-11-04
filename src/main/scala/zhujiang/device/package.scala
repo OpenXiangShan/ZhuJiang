@@ -8,6 +8,8 @@ package object device {
         outstanding: Int = 8,
         wrapper: String = "default",
         attr: String = "",
-        extPortParams: Option[AxiParams] = None
+        extPortParams: Option[AxiParams] = None,
+        hermesEntries: Int = 32,
+        hermesOutstanding: Int = 1
     )
 }

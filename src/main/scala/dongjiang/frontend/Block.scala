@@ -107,7 +107,6 @@ class Block(implicit p: Parameters) extends DJModule {
             ("zj_hn_block_dir", validReg_s1 && block_s1.dir),
             ("zj_hn_block_resp", validReg_s1 && block_s1.resp),
             ("zj_hn_block_retry", io.retry_s1),
-            ("zj_hn_hermes_retry", validReg_s1 && taskReg_s1.chi.reqIs(PrefetchTgt) && io.retry_s1),
             ("zj_hn_read_dir_fire", io.readDir_s1.fire),
             ("zj_hn_read_dir_stall", io.readDir_s1.valid && !io.readDir_s1.ready),
             ("zj_hn_req_db_fire", io.reqDB_s1.fire),

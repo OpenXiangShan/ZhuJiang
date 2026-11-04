@@ -141,8 +141,7 @@ object Read_LAN_DCT_DMT {
     )
 
     def stashOnceShared: DecodeType = (
-        fromLAN | toLAN | (reqIs(StashOnceShared) | reqIs(PrefetchTgt)) |
-            noOrder | allocate | ewa | isFullSize,
+        fromLAN | toLAN | reqIs(StashOnceShared) | noOrder | allocate | ewa | isFullSize,
         Seq(
             (sfMiss | llcIs(I)) -> first(
                 read(ReadNoSnp) | needDB,
