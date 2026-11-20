@@ -34,6 +34,7 @@ class HermesPrefetchBuffer(
         }))
         val writePending = Input(Bool())
         val invalidate = Input(Bool())
+        val demandIdReserved = Input(UInt(maxOutstanding.W))
         val demandAr = Flipped(Decoupled(new ARFlit(axiParams)))
         val memoryAr = Decoupled(new ARFlit(axiParams))
         val memoryR = Flipped(Decoupled(new RFlit(axiParams)))
@@ -53,6 +54,7 @@ class HermesPrefetchBuffer(
         val completeCount = Output(UInt(log2Ceil(entries + 1).W))
         val boundCount = Output(UInt(log2Ceil(entries + 1).W))
         val readIdsUsed = Output(UInt(log2Ceil(maxOutstanding + 1).W))
+        val readIdBusy = Output(UInt(maxOutstanding.W))
         val ddrOutstanding = Output(UInt(log2Ceil(maxOutstanding + 1).W))
         val full = Output(Bool())
         val readLimitBlocked = Output(Bool())
@@ -73,9 +75,13 @@ class HermesPrefetchBuffer(
     private val readIssued = RegInit(VecInit(Seq.fill(maxOutstanding)(false.B)))
     private val readSlot = Reg(Vec(maxOutstanding, UInt(slotBits.W)))
     private val refillBeat = RegInit(VecInit(Seq.fill(maxOutstanding)(0.U(beatBits.W))))
-    private val freeRead = VecInit(readActive.map(v => !v))
+    private val freeRead = VecInit(readActive.zipWithIndex.map { case (active, i) =>
+        !active && !io.demandIdReserved(i)
+    })
     private val nextRead = if (maxOutstanding == 1) 0.U else PriorityEncoder(freeRead.asUInt)
     private def isPrefetchId(id: UInt): Bool = id >= prefetchIdBase.U && id < (prefetchIdBase + maxOutstanding).U
+    private def demandIdIsReserved(index: UInt): Bool =
+        if (maxOutstanding == 1) io.demandIdReserved(0) else io.demandIdReserved(index)
     private def readIndex(id: UInt): UInt = {
         if (maxOutstanding == 1) 0.U else (id - prefetchIdBase.U)(readBits - 1, 0)
     }
@@ -183,8 +189,9 @@ class HermesPrefetchBuffer(
         refillBeat(nextRead) := 0.U
         queued(nextSlot) := false.B
     }
-    when(io.memoryAr.fire && isPrefetchId(io.memoryAr.bits.id)) {
-        readIssued(readIndex(io.memoryAr.bits.id)) := true.B
+    private val memoryArReadIndex = readIndex(io.memoryAr.bits.id)
+    when(io.memoryAr.fire && isPrefetchId(io.memoryAr.bits.id) && !demandIdIsReserved(memoryArReadIndex)) {
+        readIssued(memoryArReadIndex) := true.B
     }
 
     // Ready entries arbitrate independently: a slow first line never blocks a
@@ -210,7 +217,9 @@ class HermesPrefetchBuffer(
     }
     private val responseQueue = Module(new Queue(new RFlit(axiParams), entries = 2))
     private val responseArb = Module(new RRArbiter(new RFlit(axiParams), 2))
-    private val prefetchR = isPrefetchId(io.memoryR.bits.id)
+    private val memoryRReadIndex = readIndex(io.memoryR.bits.id)
+    private val prefetchR = isPrefetchId(io.memoryR.bits.id) &&
+        readIssued(memoryRReadIndex) && !demandIdIsReserved(memoryRReadIndex)
     responseArb.io.in(0).valid := io.memoryR.valid && !prefetchR
     responseArb.io.in(0).bits := io.memoryR.bits
     responseArb.io.in(1) <> replayArb.io.out
@@ -281,6 +290,7 @@ class HermesPrefetchBuffer(
     io.completeCount := PopCount(occupied.indices.map(i => occupied(i) && received(i).asUInt.andR))
     io.boundCount := PopCount(bound)
     io.readIdsUsed := PopCount(readActive)
+    io.readIdBusy := readActive.asUInt
     io.ddrOutstanding := PopCount(readIssued)
     io.full := occupied.asUInt.andR
     io.readLimitBlocked := queueVec.asUInt.orR && !freeRead.asUInt.orR

@@ -124,15 +124,23 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val waitNum           = PopCount(reqTagMatchVecReg)
 
     private val busyEntries = cms.map(_.io.info.valid)
-    private val enqCtrl = PickOneLow(busyEntries.zipWithIndex.map { case (busy, i) => busy || (i >= hermesIdBase).B })
+    private val enqCtrl = PickOneLow(busyEntries.zipWithIndex.map { case (busy, i) =>
+        if (i < hermesIdBase) busy else busy || hermes.io.readIdBusy(i - hermesIdBase)
+    })
+    hermes.io.demandIdReserved := VecInit((0 until hermesOutstanding).map { i =>
+        val cmIdx = hermesIdBase + i
+        cms(cmIdx).io.info.valid ||
+            (icn.rx.req.get.valid && !isHermesReq && enqCtrl.valid && enqCtrl.bits(cmIdx))
+    }).asUInt
     // CHI E.b CBusy uses the same 4-level occupancy encoding as HN PoS:
     // 0: <50%, 1: <75%, 2: <90%, 3: >=90%.
     private val busyCmCount = PopCount(busyEntries)
+    private val busyReadResourceCount = busyCmCount + hermes.io.readIdsUsed
     snCBusy := PriorityMux(
         Seq(
-            (busyCmCount < (node.outstanding * 0.5).toInt.U)  -> 0.U(3.W),
-            (busyCmCount < (node.outstanding * 0.75).toInt.U) -> 1.U(3.W),
-            (busyCmCount < (node.outstanding * 0.9).toInt.U)  -> 2.U(3.W),
+            (busyReadResourceCount < (node.outstanding * 0.5).toInt.U)  -> 0.U(3.W),
+            (busyReadResourceCount < (node.outstanding * 0.75).toInt.U) -> 1.U(3.W),
+            (busyReadResourceCount < (node.outstanding * 0.9).toInt.U)  -> 2.U(3.W),
             true.B                                            -> 3.U(3.W)
         )
     )
