@@ -38,6 +38,12 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
             val ack = Output(UInt(nrBank.W))
         }
         val working = Output(Bool())
+        val prefetchProbe = Flipped(Decoupled(UInt(addrBits.W)))
+        val prefetchProbeResp = Valid(new Bundle {
+            val llcHit = Bool()
+            val sfHit = Bool()
+            val busy = Bool()
+        })
 
         val config = new DJConfigIO()
 
@@ -89,7 +95,39 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
 
     val workSftReg = RegInit(0.U((readDirLatency.max(readDsLatency) * 2).W))
     workSftReg := Cat(frontends.map(_.io.working).reduce(_ | _), workSftReg(workSftReg.getWidth - 1, 1))
-    io.working := workSftReg.orR
+    private val probePending = RegInit(false.B)
+    private val probeAddr = Reg(UInt(addrBits.W))
+    private val probeConflict = RegInit(false.B)
+    private val probeQueryAddr = Mux(probePending, probeAddr, io.prefetchProbe.bits)
+    private val probeQuery = Wire(new Addr)
+    probeQuery.addr := io.prefetchProbe.bits
+    private val probeBank = probeQuery.Addr.dirBank
+    frontends.foreach(_.io.prefetchProbeAddr := probeQueryAddr)
+    private val probeBusy = frontends.map(_.io.prefetchProbeBusy).reduce(_ || _)
+    directory.io.probeVec.zipWithIndex.foreach { case (probe, i) =>
+        probe.valid := io.prefetchProbe.valid && !probePending && probeBank === i.U
+        probe.bits.addr := io.prefetchProbe.bits
+    }
+    io.prefetchProbe.ready := !probePending && Mux1H(
+        (0 until djparam.nrDirBank).map(i => probeBank === i.U), directory.io.probeVec.map(_.ready)
+    )
+    private val probeResponses = directory.io.probeRespVec
+    io.prefetchProbeResp.valid := probeResponses.map(_.valid).reduce(_ || _)
+    io.prefetchProbeResp.bits.llcHit := probeResponses.map(r => r.valid && r.bits.llcHit).reduce(_ || _)
+    io.prefetchProbeResp.bits.sfHit := probeResponses.map(r => r.valid && r.bits.sfHit).reduce(_ || _)
+    io.prefetchProbeResp.bits.busy := probeConflict || probeBusy
+    when(io.prefetchProbe.fire) {
+        probePending := true.B
+        probeAddr := io.prefetchProbe.bits
+        probeConflict := probeBusy
+    }.elsewhen(probePending) {
+        probeConflict := probeConflict || probeBusy
+    }
+    when(io.prefetchProbeResp.valid) {
+        probePending := false.B
+        HardwareAssertion.withEn(probePending, io.prefetchProbeResp.valid)
+    }
+    io.working := workSftReg.orR || probePending || io.prefetchProbe.valid
 
     frontends.zipWithIndex.foreach { case (a, b) => a.io.dirBank := b.U }
     frontends.foreach(_.io.config := io.config)

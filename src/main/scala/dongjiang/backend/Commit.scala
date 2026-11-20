@@ -348,7 +348,8 @@ class CommitEntry(implicit p: Parameters) extends DJModule {
 
     io.cleanPoS.bits.hnIdx   := io.hnIdx
     io.cleanPoS.bits.channel := taskReg.chi.channel
-    io.cleanPoS.bits.qos     := taskReg.qos
+    io.cleanPoS.bits.qos         := taskReg.qos
+    io.cleanPoS.bits.noWriteback := false.B
 
     val decValid = flagReg.intl.s.decode & !(flagReg.intl.w.cmResp | flagReg.chi.w.xCBWrData0 | flagReg.chi.w.xCBWrData1)
 

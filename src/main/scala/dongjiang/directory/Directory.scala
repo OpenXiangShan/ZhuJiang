@@ -32,6 +32,11 @@ class Directory(isTop: Boolean = false)(implicit p: Parameters) extends DJModule
         }
 
         val unlock = Flipped(Valid(new PackHnIdx))
+        val probeVec = Vec(djparam.nrDirBank, Flipped(Decoupled(new Addr)))
+        val probeRespVec = Vec(djparam.nrDirBank, Valid(new Bundle {
+            val llcHit = Bool()
+            val sfHit = Bool()
+        }))
     })
 
     val llcs = (0 until djparam.nrDirBank).map(i => Module(new DirectoryBase("llc", !isTop, i)))
@@ -50,6 +55,18 @@ class Directory(isTop: Boolean = false)(implicit p: Parameters) extends DJModule
         sf.io.read.bits  := io.readVec(i).bits
 
         io.readVec(i).ready := llc.io.read.ready & sf.io.read.ready
+
+        // Normal directory reads and writes always win over speculative probes.
+        val probeAllowed = !io.readVec(i).valid && !io.write.valid
+        llc.io.probe.valid := io.probeVec(i).valid && probeAllowed && sf.io.probe.ready
+        sf.io.probe.valid := io.probeVec(i).valid && probeAllowed && llc.io.probe.ready
+        llc.io.probe.bits.addr := io.probeVec(i).bits.addr
+        sf.io.probe.bits.addr := io.probeVec(i).bits.addr
+        io.probeVec(i).ready := probeAllowed && llc.io.probe.ready && sf.io.probe.ready
+        io.probeRespVec(i).valid := llc.io.probeResp.valid && sf.io.probeResp.valid
+        io.probeRespVec(i).bits.llcHit := llc.io.probeResp.bits
+        io.probeRespVec(i).bits.sfHit := sf.io.probeResp.bits
+        HAssert(llc.io.probeResp.valid === sf.io.probeResp.valid)
 
         llc.io.write.valid := io.write.fire & io.write.bits.llc.valid & io.write.bits.llc.bits.Addr.dirBank === i.U
         sf.io.write.valid  := io.write.fire & io.write.bits.sf.valid & io.write.bits.sf.bits.Addr.dirBank === i.U

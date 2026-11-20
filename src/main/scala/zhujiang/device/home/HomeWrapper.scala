@@ -83,7 +83,45 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
     private val requestChannels = nodes.head.ejects.filter(c => c == "REQ" || (c == "HPR" && hasHprRing))
     private val hermesArb = Module(new Arbiter(new HReqFlit, requestChannels.size))
     private val hermesQueue = Module(new Queue(new HReqFlit, entries = 8))
-    hermesQueue.io.enq <> hermesArb.io.out
+    // Query LLC/SF first; only misses without an overlapping request reach SN.
+    private val probeQueue = Module(new Queue(new HReqFlit, entries = 8))
+    private val probePending = RegInit(false.B)
+    private val probeReq = Reg(new HReqFlit)
+    // Hints may be discarded under pressure; they must not hold up demand ingress.
+    probeQueue.io.enq.valid := hermesArb.io.out.valid
+    probeQueue.io.enq.bits := hermesArb.io.out.bits
+    hermesArb.io.out.ready := true.B
+    hnx.io.prefetchProbe.valid := probeQueue.io.deq.valid && !probePending
+    hnx.io.prefetchProbe.bits := probeQueue.io.deq.bits.Addr
+    probeQueue.io.deq.ready := hnx.io.prefetchProbe.ready && !probePending
+    when(hnx.io.prefetchProbe.fire) {
+        probePending := true.B
+        probeReq := probeQueue.io.deq.bits
+    }
+    private val probeResp = hnx.io.prefetchProbeResp
+    private val probeFiltered = probeResp.bits.llcHit || probeResp.bits.sfHit || probeResp.bits.busy
+    hermesQueue.io.enq.valid := probePending && probeResp.valid && !probeFiltered
+    hermesQueue.io.enq.bits := probeReq
+    when(probeResp.valid) {
+        probePending := false.B
+        HAssert(probePending)
+    }
+    // Keep the gated directory clock alive for queued and outstanding probes.
+    cg.io.inbound := inbound || probeQueue.io.deq.valid || probePending
+    ZJPerf.accumulate(Seq(
+        ("zj_prefetchtgt_probe_received", hermesArb.io.out.fire),
+        ("zj_prefetchtgt_probe_ingress_drop", probeQueue.io.enq.valid && !probeQueue.io.enq.ready),
+        ("zj_prefetchtgt_probe_lookup", hnx.io.prefetchProbe.fire),
+        ("zj_prefetchtgt_probe_llc_hit", probeResp.valid && probeResp.bits.llcHit),
+        ("zj_prefetchtgt_probe_sf_hit", probeResp.valid && !probeResp.bits.llcHit && probeResp.bits.sfHit),
+        (
+            "zj_prefetchtgt_probe_inflight",
+            probeResp.valid && !probeResp.bits.llcHit && !probeResp.bits.sfHit && probeResp.bits.busy
+        ),
+        ("zj_prefetchtgt_probe_miss", probeResp.valid && !probeFiltered),
+        ("zj_prefetchtgt_probe_forward_drop", hermesQueue.io.enq.valid && !hermesQueue.io.enq.ready),
+        ("zj_prefetchtgt_probe_sent", hermesQueue.io.deq.fire)
+    ))
 
     for (chn <- nodes.head.ejects.filterNot(_ == "DBG").filterNot(n => n == "HPR" && !hasHprRing)) {
         val rxSeq = hnxLans.map(_.tx.bundleMap(chn))

@@ -152,12 +152,19 @@ class TaskBuffer(nrEntries: Int, sort: Boolean, timeout: Int = 8, perfName: Stri
         val sleep_s1 = Input(Bool())
         val wakeup   = Flipped(Valid(new Addr))
 
+        val probeAddr = Input(UInt(addrBits.W))
+        val probeHit = Output(Bool())
         val working = Output(Bool())
     })
 
     val entries  = Seq.fill(nrEntries) { Module(new TaskEntry(log2Ceil(nrEntries), sort, timeout)) }
     val debugVec = WireInit(VecInit(entries.map(_.io.state)))
     dontTouch(debugVec)
+
+    io.probeHit := entries.map(e => e.io.state.valid &&
+        e.io.state.addr(addrBits - 1, offsetBits) === io.probeAddr(addrBits - 1, offsetBits)
+    ).reduce(_ || _) || (io.chiTaskIn.valid &&
+        io.chiTaskIn.bits.addr(addrBits - 1, offsetBits) === io.probeAddr(addrBits - 1, offsetBits))
 
     Alloc(entries.map(_.io.chiTaskIn), io.chiTaskIn)
 

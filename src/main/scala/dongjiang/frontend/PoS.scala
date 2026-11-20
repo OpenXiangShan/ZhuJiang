@@ -8,6 +8,7 @@ import dongjiang._
 import dongjiang.utils._
 import dongjiang.bundle._
 import xs.utils.debug._
+import xs.utils.GTimer
 import zhujiang.perf.{HistogramRange, ZJPerf}
 import chisel3.experimental.BundleLiterals._
 
@@ -26,7 +27,9 @@ class PosState(implicit p: Parameters) extends DJBundle {
 
 class PosCanNest(implicit p: Parameters) extends DJBundle with HasPackHnIdx with HasQoS { val nest = Bool() }
 
-class PosClean(implicit p: Parameters) extends DJBundle with HasPackHnIdx with HasChiChannel with HasQoS
+class PosClean(implicit p: Parameters) extends DJBundle with HasPackHnIdx with HasChiChannel with HasQoS {
+    val noWriteback = Bool()
+}
 
 class PosEntry(implicit p: Parameters) extends DJModule {
 
@@ -115,6 +118,27 @@ class PosEntry(implicit p: Parameters) extends DJModule {
 
     HAssert(!(io.alloc.valid & cleanHit & canNestHit))
     HAssert.checkTimeout(!stateReg.valid, TIMEOUT_POS, cf"PoS TIMEOUT")
+
+    ZJPerf.whenEnabled {
+        val allocCycle = Reg(UInt(64.W))
+        val llcReplacement = RegInit(false.B)
+        val perfTimer = GTimer()
+        val noWritebackReplacementClean = cleanHit & io.clean.bits.isReq & llcReplacement & io.clean.bits.noWriteback
+
+        when(io.alloc.valid) {
+            llcReplacement := !io.alloc.bits.addrVal & io.alloc.bits.isReq
+            allocCycle := perfTimer
+        }.elsewhen(cleanHit & io.clean.bits.isReq) {
+            llcReplacement := false.B
+        }
+
+        // Measure physical ownership, including Backend cleanup-queue delay.
+        ZJPerf.accumulate(
+            "zj_llc_no_writeback_repl_pos_hold_sum",
+            Mux(noWritebackReplacementClean, perfTimer - allocCycle, 0.U)
+        )
+        ZJPerf.accumulate("zj_llc_no_writeback_repl_pos_hold_sampled", noWritebackReplacementClean)
+    }
 
     io.wakeup.valid := RegNext(cleanHit & stateReg.one & stateReg.tagVal)
     io.wakeup.bits.Addr.catPoS(io.config.bankId, stateReg.tag, io.hnIdx.pos.set, io.hnIdx.dirBank)
@@ -327,6 +351,8 @@ class PosTable(isTop: Boolean = false, perfBankId: Int = -1)(implicit p: Paramet
         val wakeup = Valid(new Addr)
 
         val getAddrVec = Vec(3, Flipped(new GetAddr()))
+        val probeAddr = Input(UInt(addrBits.W))
+        val probeHit = Output(Bool())
 
         val alrUsePoS = Output(UInt(log2Ceil(nrPoS + 1).W))
 
@@ -370,6 +396,14 @@ class PosTable(isTop: Boolean = false, perfBankId: Int = -1)(implicit p: Paramet
 
     HAssert(PopCount(sets.map(_.io.hnIdx_s1.valid)) <= 1.U)
     HAssert(PopCount(sets.map(_.io.wakeup.valid)) <= 1.U)
+
+    private val probeTag = io.probeAddr(addrBits - 1, offsetBits)
+    private val probeActive = sets.flatMap(_.io.stateVec).map(s =>
+        s.valid && s.tagVal && s.addr(addrBits - 1, offsetBits) === probeTag
+    ).reduce(_ || _)
+    private val probeAlloc = io.alloc_s0.valid &&
+        io.alloc_s0.bits.addr(addrBits - 1, offsetBits) === probeTag
+    io.probeHit := probeActive || probeAlloc
 
     io.alrUsePoS := PopCount(Cat(sets.flatMap(_.io.stateVec.map(_.valid))))
 

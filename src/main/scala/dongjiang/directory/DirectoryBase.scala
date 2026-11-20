@@ -65,7 +65,21 @@ class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(im
         val write   = Flipped(Decoupled(new DirEntry(dirType) with HasPackHnIdx with HasDirectAlloc))
         val resp    = Valid(new DirEntry(dirType) with HasHnTxnID { val toRepl = Bool() })
         val unlock  = Flipped(Valid(new PackHnIdx))
+        val probe = Flipped(Decoupled(new Addr(dirType)))
+        val probeResp = Valid(Bool())
     })
+
+    // Probes share the SRAM port, but never own a directory way or update PLRU.
+    private val readPort = Wire(Decoupled(chiselTypeOf(io.read.bits)))
+    private val selectProbe = io.probe.valid && !io.read.valid
+    readPort.valid := io.read.valid || io.probe.valid
+    readPort.bits := io.read.bits
+    when(selectProbe) {
+        readPort.bits := 0.U.asTypeOf(readPort.bits)
+        readPort.bits.addr := io.probe.bits.addr
+    }
+    io.read.ready := readPort.ready
+    io.probe.ready := readPort.ready && !io.read.valid
 
     require(readDirLatency == 4)
     require(dirMuticycle == 2)
@@ -163,22 +177,24 @@ class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(im
             readDirLatency,
                 new DJBundle with HasAddr with HasPackHnIdx with HasLlcPerfReqKind {
                 override def addrType: String = dirType
+                val isProbe = Bool()
                 val metaVec  = Vec(param.nrMetas, new ChiState(dirType))
                 val wriWayOH = UInt(param.ways.W)
             }
         )
     )
-    when(io.write.fire | io.read.fire) {
-        reqSftReg.last.addr     := Mux(io.write.valid, io.write.bits.addr, io.read.bits.addr)
-        reqSftReg.last.hnIdx    := Mux(io.write.valid, io.write.bits.hnIdx, io.read.bits.hnIdx)
+    when(io.write.fire | readPort.fire) {
+        reqSftReg.last.isProbe := !io.write.valid && selectProbe
+        reqSftReg.last.addr     := Mux(io.write.valid, io.write.bits.addr, readPort.bits.addr)
+        reqSftReg.last.hnIdx    := Mux(io.write.valid, io.write.bits.hnIdx, readPort.bits.hnIdx)
         reqSftReg.last.wriWayOH := Mux(io.write.valid, io.write.bits.wayOH, 0.U)
         reqSftReg.last.metaVec  := Mux(io.write.valid, io.write.bits.metaVec, 0.U.asTypeOf(reqSftReg.last.metaVec))
         if (dirType == "llc") {
-            reqSftReg.last.perfReqKind := Mux(io.write.valid, io.write.bits.perfReqKind.get, io.read.bits.perfReqKind)
+            reqSftReg.last.perfReqKind := Mux(io.write.valid, io.write.bits.perfReqKind.get, readPort.bits.perfReqKind)
         }
     }
     reqSftReg.zipWithIndex.foreach { case (sft, i) =>
-        if (i > 0) { when(shiftReg.req.orR | io.read.fire | io.write.fire) { reqSftReg(i - 1) := sft } }
+        if (i > 0) { when(shiftReg.req.orR | readPort.fire | io.write.fire) { reqSftReg(i - 1) := sft } }
     }
 
     val replMes_d2   = Wire(UInt(repl.nBits.W))
@@ -233,10 +249,10 @@ class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(im
     val writeHit_d0         = io.write.fire & io.write.bits.hit
     val wriNoHit_d0         = io.write.fire & !io.write.bits.hit & !io.write.bits.directAlloc
     val writeAny_d0         = writeHit_d0 | writeDirectAlloc_d0 | wriNoHit_d0
-    val read_d0             = io.read.fire
+    val read_d0             = readPort.fire
     val repl_d0             = shiftReg.updTagMeta_d4
 
-    val reqSet_d0 = Mux(repl_d0, req_d4.Addr.set, Mux(io.write.valid, io.write.bits.Addr.set, io.read.bits.Addr.set))
+    val reqSet_d0 = Mux(repl_d0, req_d4.Addr.set, Mux(io.write.valid, io.write.bits.Addr.set, readPort.bits.Addr.set))
 
     val wriMask_d0    = Mux(repl_d0, selWayOHReg_d4, io.write.bits.wayOH)
     val wriMetaVec_d0 = Mux(repl_d0, req_d4.metaVec, io.write.bits.metaVec)
@@ -263,15 +279,16 @@ class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(im
     HardwareAssertion(!(shiftReg.read & shiftReg.write).orR)
     HardwareAssertion.withEn((shiftReg.repl & shiftReg.req).orR, shiftReg.repl.orR)
 
-    io.read.ready  := resetDoneReg & shiftReg.tagMetaReady & !shiftReg.replWillWrite & !io.write.valid
+    readPort.ready  := resetDoneReg & shiftReg.tagMetaReady & !shiftReg.replWillWrite & !io.write.valid
     io.write.ready := resetDoneReg & shiftReg.tagMetaReady & !shiftReg.replWillWrite
     HardwareAssertion.withEn(metaArray.io.req.ready, shiftReg.updTagMeta_d4)
     HardwareAssertion.withEn(tagArray.io.req.ready, shiftReg.updTagMeta_d4)
 
     replArray.io.rreq.valid := (writeAny_d0 | read_d0) & resetDoneReg
-    replArray.io.rreq.bits  := Mux(io.write.valid, io.write.bits.Addr.set, io.read.bits.Addr.set)
+    replArray.io.rreq.bits  := Mux(io.write.valid, io.write.bits.Addr.set, readPort.bits.Addr.set)
 
-    replArray.io.wreq.valid        := shiftReg.wriUpdRepl_d4 | shiftReg.updTagMeta_d4 | (shiftReg.outDirResp_d4 & readHitReg_d4)
+    replArray.io.wreq.valid := shiftReg.wriUpdRepl_d4 | shiftReg.updTagMeta_d4 |
+        (shiftReg.outDirResp_d4 & readHitReg_d4 & !req_d4.isProbe)
     replArray.io.wreq.bits.addr    := req_d4.Addr.set
     replArray.io.wreq.bits.data(0) := newReplMesReg_d4
     HardwareAssertion.withEn(replArray.io.rreq.ready, replArray.io.rreq.valid)
@@ -342,7 +359,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(im
     dontTouch(hasInvalid_d3)
     dontTouch(hitWay_d3)
     dontTouch(invWay_d3)
-    HardwareAssertion.withEn(RegNext(hasUnuseWay_d2), !hit_d3 & shiftReg.read(D3))
+    HardwareAssertion.withEn(RegNext(hasUnuseWay_d2), !hit_d3 & shiftReg.read(D3) & !req_d3.isProbe)
 
     selWayOH_d3     := UIntToOH(selWay_d3)
     resp_d3.addr    := addrVec_d3(selWay_d3).addr
@@ -355,7 +372,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(im
 
     newReplMes_d3 := repl.get_next_state(replMesReg_d3, OHToUInt(Mux(shiftReg.wriUpdRepl_d3, req_d3.wriWayOH, selWayOH_d3)))
 
-    val read_d3     = shiftReg.read(D3) & !shiftReg.write(D3) & !shiftReg.repl(D3)
+    val read_d3     = shiftReg.read(D3) & !shiftReg.write(D3) & !shiftReg.repl(D3) & !req_d3.isProbe
     val write_d3    = !shiftReg.read(D3) & shiftReg.write(D3) & !shiftReg.repl(D3)
     val readRepl_d3 = shiftReg.read(D3) & !shiftReg.write(D3) & shiftReg.repl(D3)
     val wriRepl_d3  = !shiftReg.read(D3) & shiftReg.write(D3) & shiftReg.repl(D3)
@@ -455,7 +472,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(im
             hnIdx.pos.way := j.U
 
             val unLockHit = io.unlock.valid & io.unlock.bits.hnIdx.asUInt === hnIdx.asUInt
-            val reqHit    = shiftReg.req(D3) & req_d3.hnIdx.asUInt === hnIdx.asUInt
+            val reqHit    = shiftReg.req(D3) & !req_d3.isProbe & req_d3.hnIdx.asUInt === hnIdx.asUInt
             val readMiss  = read_d3 & reqHit & !hit_d3
             val readHit   = read_d3 & reqHit & hit_d3
             val write     = write_d3 & reqHit
@@ -501,7 +518,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(im
         }
     }
     HAssert.withEn(PopCount(unLockHitVec2.flatten) === 1.U, io.unlock.valid & io.unlock.bits.hnIdx.dirBank === io.dirBank & (io.unlock.bits.hnIdx.pos.way < lockWays.U))
-    HAssert.withEn(PopCount(reqHitVec2.flatten) === 1.U, shiftReg.req(D3))
+    HAssert.withEn(PopCount(reqHitVec2.flatten) === 1.U, shiftReg.req(D3) & !req_d3.isProbe)
 
     if (dirType == "sf") {
         reservationTable.zipWithIndex.foreach { case (reservationSet, i) =>
@@ -541,7 +558,9 @@ class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(im
         lockTable := lockNext
     }
 
-    io.resp.valid := shiftReg.outDirResp_d4
+    io.probeResp.valid := shiftReg.outDirResp_d4 & req_d4.isProbe
+    io.probeResp.bits := respReg_d4.hit
+    io.resp.valid := shiftReg.outDirResp_d4 & !req_d4.isProbe
     io.resp.bits  := respReg_d4
 
     HAssert.withEn(!io.write.bits.hit, io.write.valid && io.write.bits.directAlloc)
