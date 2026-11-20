@@ -8,16 +8,22 @@ import zhujiang.axi.{ARFlit, AxiParams, RFlit}
 class HermesPrefetchBuffer(
     axiParams: AxiParams,
     prefetchIdBase: Int,
-    entries: Int = 32,
-    maxOutstanding: Int = 8
+    entries: Int = 256,
+    maxOutstanding: Int = 8,
+    ways: Int = 4
 ) extends Module {
     private val lineBytes = 64
     private val beatBytes = axiParams.dataBits / 8
     private val beats = lineBytes / beatBytes
     private val slotBits = log2Ceil(entries).max(1)
+    private val wayBits = log2Ceil(ways).max(1)
+    private val sets = entries / ways
+    private val setBits = log2Ceil(sets)
     private val readBits = log2Ceil(maxOutstanding).max(1)
     private val beatBits = log2Ceil(beats).max(1)
     require(entries >= 2 && isPow2(entries))
+    require(ways > 0 && isPow2(ways) && entries >= ways && entries % ways == 0)
+    require(isPow2(sets))
     require(maxOutstanding > 0 && maxOutstanding <= entries)
     require(beatBytes <= lineBytes && lineBytes % beatBytes == 0)
     require(prefetchIdBase >= 0 && BigInt(prefetchIdBase + maxOutstanding) <= (BigInt(1) << axiParams.idBits))
@@ -80,36 +86,68 @@ class HermesPrefetchBuffer(
     private val responseBeat = RegInit(VecInit(Seq.fill(entries)(0.U(beatBits.W))))
     private val hintTag = io.hint.bits.addr(axiParams.addrBits - 1, 6)
     private val demandTag = io.demandAr.bits.addr(axiParams.addrBits - 1, 6)
-    private val matchVec = VecInit(occupied.indices.map(i =>
-        occupied(i) && usable(i) && !bound(i) && tags(i) === demandTag
-    ))
-    private val duplicate = VecInit(occupied.zip(tags).map {
-        case (v, tag) => v && tag === hintTag
+    private def setOf(tag: UInt): UInt =
+        if (sets == 1) 0.U(1.W) else tag(setBits - 1, 0)
+    private def setBase(set: UInt): UInt =
+        if (sets == 1) 0.U(slotBits.W) else Cat(set, 0.U(wayBits.W))
+    private def waySlot(base: UInt, way: UInt): UInt = base | way.pad(slotBits)
+    private val demandSet = setOf(demandTag)
+    private val hintSet = setOf(hintTag)
+    private val demandBase = setBase(demandSet)
+    private val hintBase = setBase(hintSet)
+    private val demandMatches = VecInit((0 until ways).map { way =>
+        val idx = waySlot(demandBase, way.U)
+        occupied(idx) && usable(idx) && !bound(idx) && tags(idx) === demandTag
+    })
+    private val matchVec = demandMatches
+    private val duplicate = VecInit((0 until ways).map { way =>
+        val idx = waySlot(hintBase, way.U)
+        occupied(idx) && tags(idx) === hintTag
     }).asUInt.orR
-    private val free = VecInit(occupied.map(v => !v))
-    private val freeSlot = PriorityEncoder(free.asUInt)
+    private val freeWays = VecInit((0 until ways).map(way => !occupied(waySlot(hintBase, way.U))))
+    private val hasFreeWay = freeWays.asUInt.orR
+    private val freeWay = PriorityEncoder(freeWays.asUInt)
+    private val activeSlotVec = VecInit((0 until entries).map { idx =>
+        readActive.zip(readSlot).map { case (active, slot) => active && slot === idx.U }.reduce(_ || _)
+    })
+    private def victimCandidate(way: Int): Bool = {
+        val idx = waySlot(hintBase, way.U)
+        occupied(idx) && !bound(idx) && !activeSlotVec(idx)
+    }
+    private val victimWays = VecInit((0 until ways).map { way =>
+        val idx = hintBase + way.U
+        val oldest = (0 until ways).filter(_ != way).map { other =>
+            val otherIdx = waySlot(hintBase, other.U)
+            !victimCandidate(other) || age(idx) <= age(otherIdx)
+        }
+        victimCandidate(way) && oldest.reduce(_ && _)
+    })
+    private val hasVictim = victimWays.asUInt.orR
+    private val victimWay = PriorityEncoder(victimWays.asUInt)
+    private val allocSlot = waySlot(hintBase, Mux(hasFreeWay, freeWay, victimWay))
+    private val canAllocate = hasFreeWay || hasVictim
     private val fullLineRead = io.demandAr.bits.addr(5, 0) === 0.U &&
         io.demandAr.bits.size === log2Ceil(beatBytes).U &&
         io.demandAr.bits.len === (beats - 1).U && io.demandAr.bits.burst === 1.U
     private val hit = matchVec.asUInt.orR && fullLineRead && !io.writePending && !io.invalidate
-    private val hitSlot = PriorityEncoder(matchVec.asUInt)
+    private val hitSlot = waySlot(demandBase, PriorityEncoder(matchVec.asUInt))
     io.hit := io.demandAr.fire && hit
     io.mergeEmpty := io.hit && !received(hitSlot).asUInt.orR
     io.mergePartial := io.hit && received(hitSlot).asUInt.orR && !received(hitSlot).asUInt.andR
     io.hitComplete := io.hit && received(hitSlot).asUInt.andR
     private val sameCycleDemand = io.demandAr.valid && demandTag === hintTag
-    io.accepted := io.hint.valid && free.asUInt.orR && !duplicate &&
+    io.accepted := io.hint.valid && canAllocate && !duplicate &&
         !io.writePending && !io.invalidate && !sameCycleDemand
     io.dropped := io.hint.valid && !io.accepted
     io.duplicate := io.hint.valid && duplicate
 
     when(io.accepted) {
-        occupied(freeSlot) := true.B
-        queued(freeSlot) := true.B
-        usable(freeSlot) := true.B
-        received(freeSlot) := VecInit(Seq.fill(beats)(false.B))
-        tags(freeSlot) := hintTag
-        age(freeSlot) := 4095.U
+        occupied(allocSlot) := true.B
+        queued(allocSlot) := true.B
+        usable(allocSlot) := true.B
+        received(allocSlot) := VecInit(Seq.fill(beats)(false.B))
+        tags(allocSlot) := hintTag
+        age(allocSlot) := 4095.U
     }
     when(io.hit) {
         bound(hitSlot) := true.B

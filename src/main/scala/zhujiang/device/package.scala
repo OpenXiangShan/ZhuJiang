@@ -9,7 +9,7 @@ package object device {
         wrapper: String = "default",
         attr: String = "",
         extPortParams: Option[AxiParams] = None,
-        hermesEntries: Int = 32,
+        hermesEntries: Int = 256,
         hermesOutstanding: Int = 1
     )
 }

@@ -19,6 +19,10 @@ import zhujiang.perf.ZJPerf
 import zhujiang.utils.DoubleCounterClockGate
 import zhujiang.{ZJDftWires, ZJRawModule}
 
+object HomePrefetchProbePolicy {
+    def shouldFilter(llcHit: Bool, sfHit: Bool): Bool = llcHit || sfHit
+}
+
 @instantiable
 class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) extends ZJRawModule with ImplicitClock with ImplicitReset {
     // HomeWrapper is elaborated once as a reusable Definition. Export its
@@ -99,7 +103,7 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
         probeReq := probeQueue.io.deq.bits
     }
     private val probeResp = hnx.io.prefetchProbeResp
-    private val probeFiltered = probeResp.bits.llcHit || probeResp.bits.sfHit || probeResp.bits.busy
+    private val probeFiltered = HomePrefetchProbePolicy.shouldFilter(probeResp.bits.llcHit, probeResp.bits.sfHit)
     hermesQueue.io.enq.valid := probePending && probeResp.valid && !probeFiltered
     hermesQueue.io.enq.bits := probeReq
     when(probeResp.valid) {
