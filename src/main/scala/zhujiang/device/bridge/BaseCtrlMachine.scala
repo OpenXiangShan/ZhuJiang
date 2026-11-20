@@ -47,30 +47,44 @@ abstract class BaseCtrlMachine[
     val payload         = Reg(genRsEntry)
     val payloadMiscNext = WireInit(payload)
 
+    protected val ownerLoad = Wire(Valid(genRsEntry))
+    protected val ownerRelease = WireDefault(false.B)
+    protected val ownerHold = WireDefault(false.B)
+    protected val suppressResponse = WireDefault(false.B)
+    protected val suppressOrder = WireDefault(false.B)
+    protected val ignoreWakeups = WireDefault(false.B)
+    protected val suppressEnqueueOrder = WireDefault(false.B)
+    ownerLoad.valid := false.B
+    ownerLoad.bits := payload
+
     val allDone                = payload.state.u.completed && payload.state.d.completed
     val valid                  = RegInit(false.B)
     val waiting                = Reg(UInt(log2Ceil(outstanding).W))
     private val payloadEnqNext = WireInit(payload)
 
-    valid         := Mux(valid, !allDone, icn.rx.req.fire)
+    valid := Mux(ownerLoad.valid, true.B,
+        Mux(ownerRelease, false.B, Mux(valid, !allDone || ownerHold, icn.rx.req.fire)))
     io.info.valid := valid
     io.info.bits  := payload.info
 
-    private val payloadUpdate = icn.rx.req.fire || valid
+    private val payloadUpdate = icn.rx.req.fire || valid || ownerLoad.valid
     when(payloadUpdate) {
-        payload := Mux(valid, payloadMiscNext, payloadEnqNext)
+        payload := Mux(ownerLoad.valid, ownerLoad.bits, Mux(valid, payloadMiscNext, payloadEnqNext))
     }
 
     icn.rx.req.ready := !valid
     icn.rx.resp.foreach(_.ready := true.B)
     icn.rx.data.ready := true.B
 
-    private val wakeupVec      = Cat(io.wakeupIns.map(wkp => wkp.valid && compareTag(wkp.bits, payload.info.addr) && valid))
+    private val wakeupVec = Cat(io.wakeupIns.map(wkp =>
+        wkp.valid && compareTag(wkp.bits, payload.info.addr) && valid && !ignoreWakeups))
     private val wakeupValid    = wakeupVec.orR
     private val wakeupValidReg = RegNext(wakeupValid)
     private val wakeupNumReg   = RegEnable(PopCount(wakeupVec), wakeupValid)
     private val waitNumSetEn   = RegNext(icn.rx.req.fire)
-    when(icn.rx.req.fire) {
+    when(ownerLoad.valid) {
+        waiting := 0.U
+    }.elsewhen(icn.rx.req.fire) {
         waiting := Fill(log2Ceil(outstanding), true.B)
     }.elsewhen(waitNumSetEn) {
         waiting := io.waitNum
@@ -79,7 +93,8 @@ abstract class BaseCtrlMachine[
         waiting := waiting - 1.U
     }
 
-    io.wakeupOut.valid := payload.state.wakeup && valid && payload.info.isSnooped
+    io.wakeupOut.valid := payload.state.wakeup && valid && payload.info.isSnooped &&
+        !suppressOrder && !ownerHold && !ownerRelease
     io.wakeupOut.bits  := payload.info.addr
     when(io.wakeupOut.valid) {
         payloadMiscNext.info.isSnooped := false.B
@@ -87,6 +102,7 @@ abstract class BaseCtrlMachine[
 
     private val req = icn.rx.req.bits.asTypeOf(new ReqFlit(node.nodeType == NodeType.S))
     payloadEnqNext.enq(req, icn.rx.req.valid)
+    when(suppressEnqueueOrder) { payloadEnqNext.info.isSnooped := false.B }
 
     private val plmnu = payloadMiscNext.state.u
     private val plu   = payload.state.u
@@ -124,7 +140,7 @@ abstract class BaseCtrlMachine[
     private val icnDBID        = payload.state.icnDBID
     private val icnComp        = allowComp && payload.state.icnComp
     private val icnCompDBID    = icnDBID && icnComp
-    icn.tx.resp.valid := valid & (icnReadReceipt || icnDBID || icnComp)
+    icn.tx.resp.valid := valid && !suppressResponse && (icnReadReceipt || icnDBID || icnComp)
     icn.tx.resp.bits  := DontCare
     icn.tx.resp.bits.Opcode := Mux(
         icnCompDBID,

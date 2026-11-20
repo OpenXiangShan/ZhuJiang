@@ -10,6 +10,8 @@ package object device {
         attr: String = "",
         extPortParams: Option[AxiParams] = None,
         hermesEntries: Int = 256,
-        hermesOutstanding: Int = 1
+        hermesOutstanding: Int = 1,
+        hermesWays: Int = 4,
+        hermesAgeCycles: Int = 4095
     )
 }

@@ -4,6 +4,7 @@ import chisel3._
 import chisel3.experimental.hierarchy.{instantiable, public}
 import chisel3.util._
 import dongjiang.DongJiang
+import utility.Constantin
 import org.chipsalliance.cde.config.Parameters
 import xijiang.router.base.DeviceIcnBundle
 import xijiang.{Node, NodeType}
@@ -20,7 +21,7 @@ import zhujiang.utils.DoubleCounterClockGate
 import zhujiang.{ZJDftWires, ZJRawModule}
 
 object HomePrefetchProbePolicy {
-    def shouldFilter(llcHit: Bool, sfHit: Bool): Bool = llcHit || sfHit
+    def shouldFilter(llcHit: Bool, sfHit: Bool, busy: Bool): Bool = !busy && (llcHit || sfHit)
 }
 
 @instantiable
@@ -87,25 +88,32 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
     private val requestChannels = nodes.head.ejects.filter(c => c == "REQ" || (c == "HPR" && hasHprRing))
     private val hermesArb = Module(new Arbiter(new HReqFlit, requestChannels.size))
     private val hermesQueue = Module(new Queue(new HReqFlit, entries = 8))
-    // Query LLC/SF first; only misses without an overlapping request reach SN.
-    private val probeQueue = Module(new Queue(new HReqFlit, entries = 8))
+    // Sample the mode at ingress; an outstanding probe keeps its handshake.
+    private val probeEnable = Constantin.createRecord("snPrefetchHnProbeEnable", initValue = true)
+    private val probeQueue = Module(new Queue(new Bundle {
+        val req = new HReqFlit
+        val probe = Bool()
+    }, entries = 8))
     private val probePending = RegInit(false.B)
     private val probeReq = Reg(new HReqFlit)
     // Hints may be discarded under pressure; they must not hold up demand ingress.
     probeQueue.io.enq.valid := hermesArb.io.out.valid
-    probeQueue.io.enq.bits := hermesArb.io.out.bits
+    probeQueue.io.enq.bits.req := hermesArb.io.out.bits
+    probeQueue.io.enq.bits.probe := probeEnable.orR
     hermesArb.io.out.ready := true.B
-    hnx.io.prefetchProbe.valid := probeQueue.io.deq.valid && !probePending
-    hnx.io.prefetchProbe.bits := probeQueue.io.deq.bits.Addr
-    probeQueue.io.deq.ready := hnx.io.prefetchProbe.ready && !probePending
+    hnx.io.prefetchProbe.valid := probeQueue.io.deq.valid && probeQueue.io.deq.bits.probe && !probePending
+    hnx.io.prefetchProbe.bits := probeQueue.io.deq.bits.req.Addr
+    probeQueue.io.deq.ready := !probePending && Mux(probeQueue.io.deq.bits.probe, hnx.io.prefetchProbe.ready, true.B)
     when(hnx.io.prefetchProbe.fire) {
         probePending := true.B
-        probeReq := probeQueue.io.deq.bits
+        probeReq := probeQueue.io.deq.bits.req
     }
     private val probeResp = hnx.io.prefetchProbeResp
-    private val probeFiltered = HomePrefetchProbePolicy.shouldFilter(probeResp.bits.llcHit, probeResp.bits.sfHit)
-    hermesQueue.io.enq.valid := probePending && probeResp.valid && !probeFiltered
-    hermesQueue.io.enq.bits := probeReq
+    private val probeFiltered = HomePrefetchProbePolicy.shouldFilter(
+        probeResp.bits.llcHit, probeResp.bits.sfHit, probeResp.bits.busy)
+    private val bypassHint = probeQueue.io.deq.valid && !probeQueue.io.deq.bits.probe && !probePending
+    hermesQueue.io.enq.valid := bypassHint || (probePending && probeResp.valid && !probeFiltered)
+    hermesQueue.io.enq.bits := Mux(bypassHint, probeQueue.io.deq.bits.req, probeReq)
     when(probeResp.valid) {
         probePending := false.B
         HAssert(probePending)
@@ -116,13 +124,15 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
         ("zj_prefetchtgt_probe_received", hermesArb.io.out.fire),
         ("zj_prefetchtgt_probe_ingress_drop", probeQueue.io.enq.valid && !probeQueue.io.enq.ready),
         ("zj_prefetchtgt_probe_lookup", hnx.io.prefetchProbe.fire),
-        ("zj_prefetchtgt_probe_llc_hit", probeResp.valid && probeResp.bits.llcHit),
-        ("zj_prefetchtgt_probe_sf_hit", probeResp.valid && !probeResp.bits.llcHit && probeResp.bits.sfHit),
+        ("zj_prefetchtgt_probe_llc_hit", probeResp.valid && !probeResp.bits.busy && probeResp.bits.llcHit),
+        ("zj_prefetchtgt_probe_sf_hit",
+            probeResp.valid && !probeResp.bits.busy && !probeResp.bits.llcHit && probeResp.bits.sfHit),
         (
             "zj_prefetchtgt_probe_inflight",
-            probeResp.valid && !probeResp.bits.llcHit && !probeResp.bits.sfHit && probeResp.bits.busy
+            probeResp.valid && probeResp.bits.busy
         ),
-        ("zj_prefetchtgt_probe_miss", probeResp.valid && !probeFiltered),
+        ("zj_prefetchtgt_probe_miss", probeResp.valid && !probeResp.bits.busy && !probeFiltered),
+        ("zj_prefetchtgt_bypass", bypassHint),
         ("zj_prefetchtgt_probe_forward_drop", hermesQueue.io.enq.valid && !hermesQueue.io.enq.ready),
         ("zj_prefetchtgt_probe_sent", hermesQueue.io.deq.fire)
     ))

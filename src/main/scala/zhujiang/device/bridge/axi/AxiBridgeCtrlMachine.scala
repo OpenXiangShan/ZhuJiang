@@ -36,6 +36,48 @@ class AxiBridgeCtrlMachine(
         val resp = Input(Bool())
     })
 
+    val prefetch = IO(new Bundle {
+        val allocate = Input(Bool())
+        val release = Input(Bool())
+        val completeHit = Input(Bool())
+        val chiDone = Input(Bool())
+        val take = Flipped(Decoupled(new AxiRsEntry))
+        val give = Decoupled(new AxiRsEntry)
+        val pure = Output(Bool())
+        val key = Output(new zhujiang.chi.ReqFlit(true))
+        val s1 = Output(Bool())
+    })
+    private val pure = RegInit(false.B)
+    private val key = Reg(new zhujiang.chi.ReqFlit(true))
+    private val s1 = RegNext(icn.rx.req.fire, false.B)
+    private val responsePending = RegInit(false.B)
+    when(icn.rx.req.fire) {
+        pure := prefetch.allocate
+        key := icn.rx.req.bits
+    }.elsewhen(prefetch.take.fire || prefetch.release) {
+        pure := false.B
+    }
+    when(io.readDataFire && io.readDataLast) { responsePending := true.B }
+    when(prefetch.chiDone) { responsePending := false.B }
+    ownerHold := responsePending || (io.readDataFire && io.readDataLast) || pure
+    suppressResponse := pure || ownerRelease
+    ignoreWakeups := pure
+    suppressOrder := pure
+    suppressEnqueueOrder := prefetch.allocate
+    ownerRelease := prefetch.release || prefetch.give.fire
+    prefetch.pure := pure && valid
+    prefetch.key := key
+    prefetch.s1 := s1 && valid && !pure && io.waitNum === 0.U
+    prefetch.give.valid := prefetch.s1 && payload.state.axiRaddr
+    prefetch.give.bits := payloadMiscNext
+    prefetch.take.ready := pure && valid
+    ownerLoad.valid := prefetch.take.fire
+    ownerLoad.bits := prefetch.take.bits
+    // Keep the physical AR action already owned by this enhanced CM.
+    ownerLoad.bits.state.d.raddr := payloadMiscNext.state.d.raddr
+    when(prefetch.completeHit) { payloadMiscNext.state.d.raddr := true.B }
+    when(s1 && pure) { waiting := 0.U }
+
     private val allocReqIssued = Reg(Bool())
     dataBufferAlloc.req.valid     := valid && !allocReqIssued && !payload.state.bufferAllocated && waiting === 0.U
     dataBufferAlloc.req.bits.size := payload.info.size
@@ -85,8 +127,8 @@ class AxiBridgeCtrlMachine(
     axi.aw.bits.cache := cache
     axi.aw.bits.qos   := payload.info.qos
 
-    axi.ar.valid      := valid && payload.state.axiRaddr && !waiting.orR
-    axi.ar.bits       := DontCare
+    axi.ar.valid      := valid && payload.state.axiRaddr && !waiting.orR && !prefetch.completeHit
+    axi.ar.bits       := 0.U.asTypeOf(axi.ar.bits)
     axi.ar.bits.id    := io.idx
     axi.ar.bits.addr  := payload.info.addr
     axi.ar.bits.len   := len

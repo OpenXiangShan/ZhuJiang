@@ -251,7 +251,8 @@ class CommitEntry(implicit p: Parameters) extends DJModule {
         cycle := Mux(stashInvalid, 0.U, Mux(stashInstall, perfTimer, taskReg.dir.llc.metaVec.head.stashInstallCycle.get))
     }
     io.replTask.bits.dir.llc.metaVec.head.stashRequestCycle.foreach { cycle =>
-        cycle := Mux(stashInvalid, 0.U, Mux(stashInstall, taskReg.chi.perfIngressCycle.get, taskReg.dir.llc.metaVec.head.stashRequestCycle.get))
+        cycle := Mux(stashInvalid, 0.U, Mux(stashInstall,
+            taskReg.chi.perfIngressCycle.getOrElse(0.U), taskReg.dir.llc.metaVec.head.stashRequestCycle.get))
     }
 
     ZJPerf.whenEnabled {
