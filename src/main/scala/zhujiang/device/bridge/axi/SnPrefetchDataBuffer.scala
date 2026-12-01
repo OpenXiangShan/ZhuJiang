@@ -23,8 +23,8 @@ class SnPrefetchDataBuffer(
     private val beats = 64 / (axi.dataBits / 8)
     private val beatBits = log2Ceil(beats + 1)
     private val base = total - enhanced
-    // Nonzero security extensions are rejected at ingress; the key retains full physical line, MemAttr and SnpAttr.
-    private val keyBits = axi.addrBits - 6 + 5
+    // The bridge rejects unsupported security domains before looking up a physical cacheline.
+    private val keyBits = axi.addrBits - 6
     val io = IO(new Bundle {
         val start = Vec(enhanced, Flipped(Valid(UInt(keyBits.W))))
         val claim = Input(Vec(enhanced, Bool()))
@@ -83,7 +83,7 @@ class SnPrefetchDataBuffer(
     private val owners = Reg(Vec(entries, UInt(cmBits.W)))
     private val cursors = RegInit(VecInit(Seq.fill(entries)(0.U(beatBits.W))))
     private val age = Reg(Vec(entries, UInt(log2Ceil(ageCycles + 1).max(1).W)))
-    private def line(key: UInt): UInt = key(keyBits - 1, 5)
+    private def line(key: UInt): UInt = key
     private def set(key: UInt): UInt = if (sets == 1) 0.U else line(key)(setBits - 1, 0)
     private def slot(key: UInt, way: Int): UInt =
         if (sets == 1) way.U(slotBits.W) else Cat(set(key), way.U(log2Ceil(ways).W))

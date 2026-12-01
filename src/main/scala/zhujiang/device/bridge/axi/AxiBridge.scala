@@ -64,20 +64,26 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private def readSelect(self: SnArCandidate, other: SnArCandidate): Bool =
         (self.demand && !other.demand) || (self.demand === other.demand && self.payload.qos >= other.payload.qos)
     private val arArb = Module(new ConditionVipArbiter(new SnArCandidate(axiParams), node.outstanding, readSelect))
-    private val arQueue = Module(new Queue(new ARFlit(axiParams), 2))
-    arQueue.io.enq.valid := arArb.io.out.valid
-    arQueue.io.enq.bits := arArb.io.out.bits.payload
-    arArb.io.out.ready := arQueue.io.enq.ready
-    axi.ar <> arQueue.io.deq
+    private val arHeld = RegInit(false.B)
+    private val heldAr = Reg(new ARFlit(axiParams))
+    // Bypass an accepted descriptor unless AXI backpressure requires it to be held.
+    axi.ar.valid := arHeld || arArb.io.out.valid
+    axi.ar.bits := Mux(arHeld, heldAr, arArb.io.out.bits.payload)
+    arArb.io.out.ready := !arHeld || axi.ar.ready
+    when(arArb.io.out.fire) {
+        arHeld := arHeld || !axi.ar.ready
+        when(arHeld || !axi.ar.ready) {
+            heldAr := arArb.io.out.bits.payload
+        }
+    }.elsewhen(axi.ar.fire) {
+        arHeld := false.B
+    }
     private val prefetchData = Module(new SnPrefetchDataBuffer(
         axiParams, node.outstanding, hermesOutstanding, hermesEntries,
         node.axiDevParams.get.hermesWays, node.axiDevParams.get.hermesAgeCycles
     ))
-    private val readResponseArb = Module(new RRArbiter(new RFlit(axiParams), 2))
-    private val readResponseQueue = Module(new Queue(new RFlit(axiParams), 2))
-    readResponseQueue.io.enq <> readResponseArb.io.out
-    private val readResponse = readResponseQueue.io.deq
-    readResponseArb.io.in(1) <> prefetchData.io.response
+    private val memoryResponse = Wire(Decoupled(new RFlit(axiParams)))
+    private val readResponses = Seq(memoryResponse, prefetchData.io.response)
 
     private val dataBuffer              = Module(new AxiDataBuffer(axiParams, node.outstanding, node.outstanding))
     private val dataBufferallocSelector = Module(new DataBufferAllocReqSelector(node.outstanding))
@@ -131,10 +137,13 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val req = icn.rx.req.get.bits.asTypeOf(new ReqFlit(true))
     private val isHermesReq = req.Opcode === ReqOpcode.PrefetchTgt
     private val isWriteReq = !isHermesReq && req.Opcode =/= ReqOpcode.ReadNoSnp
+    private def supportedLine(r: ReqFlit): Bool =
+        r.Size === 6.U && r.Addr(5, 0) === 0.U && !r.Excl && r.Order <= 1.U &&
+            r.SecID1 === 0.U && r.MECID === 0.U && r.MPAM === 0.U && r.PBHA === 0.U
     private def supported(r: ReqFlit): Bool =
-        r.Size === 6.U && r.Addr(5, 0) === 0.U && !r.MemAttr(1) && r.MemAttr(2) && !r.Excl &&
-            r.Order <= 1.U && r.SecID1 === 0.U && r.MECID === 0.U && r.MPAM === 0.U && r.PBHA === 0.U
-    private def key(r: ReqFlit): UInt = Cat(r.Addr(raw - 1, 6), r.MemAttr, r.SnpAttr)
+        supportedLine(r) && r.Opcode === ReqOpcode.ReadNoSnp && !r.MemAttr(1) && r.MemAttr(2)
+    // Only the supported zero-extension domain is reusable. Hint MemAttr/SnpAttr do not identify data.
+    private def key(r: ReqFlit): UInt = r.Addr(raw - 1, 6)
     private def sameKey(a: ReqFlit, b: ReqFlit): Bool = key(a) === key(b)
     private val shouldBeWaited = cms.map(cm => cm.io.info.valid && !cm.prefetch.pure &&
         !cm.io.wakeupOut.valid && cm.io.info.bits.isSnooped)
@@ -157,7 +166,7 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         (busyCmCount * 10.U < (node.outstanding * 9).U) -> 2.U(3.W),
         true.B -> 3.U(3.W)
     ))
-    private val hintSupported = supported(req) && req.Order === 0.U && req.TxnID === 0.U && !req.ExpCompAck
+    private val hintSupported = supportedLine(req) && req.Order === 0.U && req.TxnID === 0.U && !req.ExpCompAck
     private val hintFire = icn.rx.req.get.fire && isHermesReq
     private val hintDuplicate = duplicateCM || prefetchData.io.duplicate
     private val hintAccept = hintFire && hintSupported && !hintDuplicate && !writeHazard &&
@@ -189,14 +198,22 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         cm.icn.rx.req.valid := hintAllocate ||
             (icn.rx.req.get.valid && !isHermesReq && enqCtrl.valid && enqCtrl.bits(idx))
         cm.icn.rx.req.bits := req
-        when(hintAllocate) { cm.icn.rx.req.bits.Opcode := ReqOpcode.ReadNoSnp }
+        when(hintAllocate) {
+            cm.icn.rx.req.bits.Opcode := ReqOpcode.ReadNoSnp
+            // PrefetchTgt attributes are not a memory-read encoding; generate an ordinary cacheable read.
+            cm.icn.rx.req.bits.MemAttr := "b1101".U
+            cm.icn.rx.req.bits.SnpAttr := false.B
+        }
         cm.icn.rx.data.valid := dataBuffer.io.toCmDat.valid && dataBuffer.io.toCmDat.bits.TxnID === idx.U
         cm.icn.rx.data.bits  := dataBuffer.io.toCmDat.bits
 
         cm.axi.b.valid     := axi.b.valid && axi.b.bits.id === idx.U
         cm.axi.b.bits      := axi.b.bits
-        cm.io.readDataFire := readResponse.fire && readResponse.bits.id === idx.U
-        cm.io.readDataLast := readResponse.bits._last
+        val readHits = readResponses.map(r => r.fire && r.bits.id === idx.U)
+        cm.io.readDataFire := VecInit(readHits).asUInt.orR
+        cm.io.readDataLast := VecInit(readResponses.zip(readHits).map { case (r, hit) =>
+            hit && r.bits._last
+        }).asUInt.orR
         cm.io.waitNum := waitNum
         cm.prefetch.completeHit := decisionOH(idx) && prefetchData.io.hit
         cm.prefetch.give.ready := decisionOH(idx) && canMerge
@@ -216,9 +233,9 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val speculativeR = isHermesId(axi.r.bits.id) && (pureCM(axi.r.bits.id) || claimedR)
     prefetchData.io.memory.valid := axi.r.valid && speculativeR
     prefetchData.io.memory.bits := axi.r.bits
-    readResponseArb.io.in(0).valid := axi.r.valid && !speculativeR
-    readResponseArb.io.in(0).bits := axi.r.bits
-    axi.r.ready := Mux(speculativeR, prefetchData.io.memory.ready, readResponseArb.io.in(0).ready)
+    memoryResponse.valid := axi.r.valid && !speculativeR
+    memoryResponse.bits := axi.r.bits
+    axi.r.ready := Mux(speculativeR, prefetchData.io.memory.ready, memoryResponse.ready)
     axi.b.ready := true.B
     private val outstandingRead = RegInit(VecInit(Seq.fill(node.outstanding)(false.B)))
     when(axi.ar.fire) {
@@ -231,42 +248,48 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         assert(outstandingRead(axi.r.bits.id) || (axi.ar.fire && axi.ar.bits.id === axi.r.bits.id))
         when(axi.r.bits._last) { outstandingRead(axi.r.bits.id) := false.B }
     }
+    assert(!(memoryResponse.fire && prefetchData.io.response.fire) ||
+        memoryResponse.bits.id =/= prefetchData.io.response.bits.id,
+        "two return sources advanced the same CM")
     assert(PopCount(decisions) <= 1.U)
     assert(PopCount(mergeOH) <= 1.U)
 
-    private val readDataPipe = Module(new Queue(new SnChiReadResponse(node.outstanding), entries = 1, pipe = true))
-    private val ctrlVec      = VecInit(cms.map(_.io.info.bits))
-    private val ctrlSel      = ctrlVec(readResponse.bits.id(log2Ceil(node.outstanding) - 1, 0))
-
-    readDataPipe.io.enq.valid := readResponse.valid
-    readResponse.ready        := readDataPipe.io.enq.ready
-
-    readDataPipe.io.enq.bits.flit        := DontCare
-    readDataPipe.io.enq.bits.flit.Data   := readResponse.bits.data
-    readDataPipe.io.enq.bits.flit.Opcode := DatOpcode.CompData
-    if (dw == 512) {
-        readDataPipe.io.enq.bits.flit.DataID := 0.U
-    } else if (dw == 256) {
-        readDataPipe.io.enq.bits.flit.DataID := Cat(ctrlSel.addr(5), false.B) + (ctrlSel.readCnt << 1)
-    } else if (dw == 128) {
-        readDataPipe.io.enq.bits.flit.DataID := ctrlSel.addr(5, 4) + ctrlSel.readCnt
-    } else {
-        require(requirement = false, s"illegal DW $dw")
+    private val readDataPipe = Module(new SnReadReturnQueue(new SnChiReadResponse(node.outstanding)))
+    private val ctrlVec = VecInit(cms.map(_.io.info.bits))
+    private def makeReadResponse(r: RFlit): SnChiReadResponse = {
+        val response = Wire(new SnChiReadResponse(node.outstanding))
+        val ctrl = ctrlVec(r.id(log2Ceil(node.outstanding) - 1, 0))
+        response.flit := DontCare
+        response.flit.Data := r.data
+        response.flit.Opcode := DatOpcode.CompData
+        if (dw == 512) {
+            response.flit.DataID := 0.U
+        } else if (dw == 256) {
+            response.flit.DataID := Cat(ctrl.addr(5), false.B) + (ctrl.readCnt << 1)
+        } else if (dw == 128) {
+            response.flit.DataID := ctrl.addr(5, 4) + ctrl.readCnt
+        } else {
+            require(requirement = false, s"illegal DW $dw")
+        }
+        response.flit.TxnID := ctrl.returnTxnId.get
+        response.flit.SrcID := node.nodeId.U
+        response.flit.TgtID := ctrl.returnNid.get
+        response.flit.HomeNID := ctrl.srcId
+        response.flit.DBID := ctrl.txnId
+        response.flit.Resp := "b010".U
+        response.flit.RespErr := r.resp
+        response.flit.QoS := ctrl.qos
+        response.flit.CBusy := snCBusy
+        response.flit.BE := Mux(ctrl.size === 6.U, Fill(bew, true.B), MaskGen(ctrl.addr, ctrl.size, bew))
+        response.cm := r.id
+        response.last := r._last
+        response
     }
-    readDataPipe.io.enq.bits.flit.TxnID   := ctrlSel.returnTxnId.get
-    readDataPipe.io.enq.bits.flit.SrcID   := node.nodeId.U
-    readDataPipe.io.enq.bits.flit.TgtID   := ctrlSel.returnNid.get
-    readDataPipe.io.enq.bits.flit.HomeNID := ctrlSel.srcId
-    readDataPipe.io.enq.bits.flit.DBID    := ctrlSel.txnId
-    readDataPipe.io.enq.bits.flit.Resp    := "b010".U
-    readDataPipe.io.enq.bits.flit.RespErr := readResponse.bits.resp
-    readDataPipe.io.enq.bits.flit.QoS     := ctrlSel.qos
-    readDataPipe.io.enq.bits.flit.CBusy   := snCBusy
-    readDataPipe.io.enq.bits.flit.BE :=
-        Mux(ctrlSel.size === 6.U, Fill(bew, true.B), MaskGen(ctrlSel.addr, ctrlSel.size, bew))
-
-    readDataPipe.io.enq.bits.cm := readResponse.bits.id
-    readDataPipe.io.enq.bits.last := readResponse.bits._last
+    readResponses.zip(readDataPipe.io.enq).foreach { case (source, sink) =>
+        sink.valid := source.valid
+        sink.bits := makeReadResponse(source.bits)
+        source.ready := sink.ready
+    }
     icn.tx.data.get.valid := readDataPipe.io.deq.valid
     icn.tx.data.get.bits := readDataPipe.io.deq.bits.flit.asTypeOf(icn.tx.data.get.bits)
     readDataPipe.io.deq.ready := icn.tx.data.get.ready

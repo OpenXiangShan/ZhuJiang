@@ -59,7 +59,7 @@ class AxiBridgeCtrlMachine(
     }
     when(io.readDataFire && io.readDataLast) { responsePending := true.B }
     when(prefetch.chiDone) { responsePending := false.B }
-    ownerHold := responsePending || (io.readDataFire && io.readDataLast) || pure
+    ownerHold := (responsePending && !prefetch.chiDone) || (io.readDataFire && io.readDataLast) || pure
     suppressResponse := pure || ownerRelease
     ignoreWakeups := pure
     suppressOrder := pure

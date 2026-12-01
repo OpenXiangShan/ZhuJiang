@@ -21,6 +21,7 @@ import zhujiang.ZJParametersKey
 import zhujiang.utils.SramPwrCtlBoring
 import zhujiang.perf.ZJPerf
 import xs.utils.FileRegisters
+import utility.{CBusyPolicy, CBusyPredictor, CBusyRuntimeConfig, Constantin}
 
 class DJConfigIO(implicit p: Parameters) extends DJBundle {
     val ci       = Input(UInt(ciBits.W))
@@ -127,7 +128,8 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
         probePending := false.B
         HardwareAssertion.withEn(probePending, io.prefetchProbeResp.valid)
     }
-    io.working := workSftReg.orR || probePending || io.prefetchProbe.valid
+    private val pressureWorking = WireDefault(false.B)
+    io.working := workSftReg.orR || probePending || io.prefetchProbe.valid || pressureWorking
 
     frontends.zipWithIndex.foreach { case (a, b) => a.io.dirBank := b.U }
     frontends.foreach(_.io.config := io.config)
@@ -139,7 +141,14 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
     val snCBusy = RegInit(0.U(3.W))
     val snCBusyIdle = RegInit(0.U(10.W))
     val snHard = io.lan.tx.req.get.valid && !io.lan.tx.req.get.ready
-    val snHint = snCBusy(1, 0) >= 2.U
+    private val snPressureMode = CBusyRuntimeConfig.mode("hnCBusyMode")
+    private val snPressurePredictor = Module(new CBusyPredictor(snNodeIdSeq.size))
+    CBusyRuntimeConfig.connect(snPressurePredictor.io.config, "hnCbusy", "")
+    pressureWorking := snPressureMode === 2.U && snPressurePredictor.io.working
+    private val hnPbopCBusyGateEnable = Constantin.createRecord("hnPbopCBusyGateEnable", initValue = false)
+    private val predictedSnPressure = CBusyPolicy.max(snPressurePredictor.io.state.toSeq)
+    private val selectedSnPressure = CBusyPolicy.select(snPressureMode, snCBusy, predictedSnPressure)
+    val snHint = hnPbopCBusyGateEnable && selectedSnPressure >= 2.U
     val snAdmitDemandOnly = snHint || snHard
     hnPbop.io.bankId := io.config.bankId
 
@@ -224,6 +233,15 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
     // Do not fold SN occupancy into the CBusy sent back to RN.
     val rspFromSn = rxRspArb.io.out.fire && fromLanXNode(rxRspArb.io.out.bits.SrcID, snNodeIdSeq)
     val datFromSn = rxDatArb.io.out.fire && fromLanXNode(rxDatArb.io.out.bits.SrcID, snNodeIdSeq)
+    Seq(
+        (rspFromSn, rxRspArb.io.out.bits.SrcID, rxRspArb.io.out.bits.CBusy),
+        (datFromSn, rxDatArb.io.out.bits.SrcID, rxDatArb.io.out.bits.CBusy)
+    ).zipWithIndex.foreach { case ((fire, src, busy), lane) =>
+        val matches = VecInit(snNodeIdSeq.map(id => src === id.U))
+        snPressurePredictor.io.samples(lane).valid := fire && snPressureMode === 2.U
+        snPressurePredictor.io.samples(lane).bits.endpoint := OHToUInt(matches)
+        snPressurePredictor.io.samples(lane).bits.busy := busy
+    }
     when(rspFromSn || datFromSn) {
         val rspCBusy = Mux(rspFromSn, rxRspArb.io.out.bits.CBusy, 0.U)
         val datCBusy = Mux(datFromSn, rxDatArb.io.out.bits.CBusy, 0.U)
