@@ -90,7 +90,14 @@ object Read_LAN_DCT_DMT {
         readOnce_allocate_ewa,
         readOnce_allocate_fullSize,
         readOnce_allocate_ewa_fullSize
-    )
+    ).flatMap { ordered =>
+        // Cache-originated ReadOnce requests do not require endpoint ordering.
+        // Retain the existing ordered DMA encodings and decode both policies
+        // through the same data/snoop path without registering an RN sharer.
+        val unordered = WireInit(ordered._1.asTypeOf(new ChiInst()))
+        unordered.order := Order.None
+        Seq(ordered, (unordered.asUInt, ordered._2))
+    }
 
     def readNotSharedDirty: DecodeType = (
         fromLAN | toLAN | reqIs(ReadNotSharedDirty) | expCompAck | noOrder | allocate | ewa | isFullSize,
