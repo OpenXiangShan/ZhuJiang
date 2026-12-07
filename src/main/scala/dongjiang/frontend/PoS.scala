@@ -8,6 +8,7 @@ import dongjiang._
 import dongjiang.utils._
 import dongjiang.bundle._
 import xs.utils.debug._
+import xs.utils.GTimer
 import zhujiang.perf.{HistogramRange, ZJPerf}
 import chisel3.experimental.BundleLiterals._
 
@@ -26,7 +27,9 @@ class PosState(implicit p: Parameters) extends DJBundle {
 
 class PosCanNest(implicit p: Parameters) extends DJBundle with HasPackHnIdx with HasQoS { val nest = Bool() }
 
-class PosClean(implicit p: Parameters) extends DJBundle with HasPackHnIdx with HasChiChannel with HasQoS
+class PosClean(implicit p: Parameters) extends DJBundle with HasPackHnIdx with HasChiChannel with HasQoS {
+    val noWriteback = Bool()
+}
 
 class PosEntry(implicit p: Parameters) extends DJModule {
 
@@ -116,18 +119,41 @@ class PosEntry(implicit p: Parameters) extends DJModule {
     HAssert(!(io.alloc.valid & cleanHit & canNestHit))
     HAssert.checkTimeout(!stateReg.valid, TIMEOUT_POS, cf"PoS TIMEOUT")
 
+    ZJPerf.whenEnabled {
+        val allocCycle = Reg(UInt(64.W))
+        val llcReplacement = RegInit(false.B)
+        val perfTimer = GTimer()
+        val noWritebackReplacementClean = cleanHit & io.clean.bits.isReq & llcReplacement & io.clean.bits.noWriteback
+
+        when(io.alloc.valid) {
+            llcReplacement := !io.alloc.bits.addrVal & io.alloc.bits.isReq
+            allocCycle := perfTimer
+        }.elsewhen(cleanHit & io.clean.bits.isReq) {
+            llcReplacement := false.B
+        }
+
+        // Measure physical ownership, including Backend cleanup-queue delay.
+        ZJPerf.accumulate(
+            "zj_llc_no_writeback_repl_pos_hold_sum",
+            Mux(noWritebackReplacementClean, perfTimer - allocCycle, 0.U)
+        )
+        ZJPerf.accumulate("zj_llc_no_writeback_repl_pos_hold_sampled", noWritebackReplacementClean)
+    }
+
     io.wakeup.valid := RegNext(cleanHit & stateReg.one & stateReg.tagVal)
     io.wakeup.bits.Addr.catPoS(io.config.bankId, stateReg.tag, io.hnIdx.pos.set, io.hnIdx.dirBank)
 }
 
-class PosSet(implicit p: Parameters) extends DJModule {
+class PosSet(perfSetId: Int = -1)(implicit p: Parameters) extends DJModule {
 
     val io = IO(new Bundle {
         val config  = new DJConfigIO()
         val dirBank = Input(UInt(dirBankBits.W))
         val posSet  = Input(UInt(posSetBits.W))
 
-        val alloc_s0 = Flipped(Valid(new Addr with HasChiChannel))
+        val alloc_s0 = Flipped(Valid(new Addr with HasChiChannel {
+            val isStash = Bool()
+        }))
         val sleep_s1 = Output(Bool())
         val block_s1 = Output(Bool())
         val hnIdx_s1 = Valid(new HnIndex)
@@ -143,6 +169,8 @@ class PosSet(implicit p: Parameters) extends DJModule {
         val wakeup = Valid(new Addr)
 
         val stateVec = Output(Vec(posWays, new PosState with HasAddr))
+        val stashHitPos = Output(Bool())
+        val stashLatePos = Output(Bool())
     })
     dontTouch(io.stateVec)
 
@@ -151,7 +179,9 @@ class PosSet(implicit p: Parameters) extends DJModule {
 
     val esVec = VecInit(entries.map(_.io.state))
 
-    val allocReg_s1    = RegInit(Valid(new Addr with HasChiChannel).Lit(_.valid -> false.B))
+    val allocReg_s1    = RegInit(Valid(new Addr with HasChiChannel {
+        val isStash = Bool()
+    }).Lit(_.valid -> false.B))
     val allocWayReg_s1 = Reg(UInt(posWayBits.W))
 
     val allocTag_s0 = io.alloc_s0.bits.Addr.posTag; dontTouch(allocTag_s0)
@@ -175,6 +205,20 @@ class PosSet(implicit p: Parameters) extends DJModule {
     val matchReqS1_s0 = allocReg_s1.valid & allocTag_s0 === allocReg_s1.bits.Addr.posTag
 
     val block_s0 = Mux(io.alloc_s0.bits.isSnp, blockSnp_s0, blockReq_s0) | matchReqS1_s0 | lockReg | io.reqPoS.valid
+
+    val stashPosBlocked = io.alloc_s0.valid && io.alloc_s0.bits.isStash && block_s0
+    val prevStashBlocked = RegInit(false.B)
+    val prevStashAddr = Reg(UInt(addrBits.W))
+    val stashPosHit = stashPosBlocked && (!prevStashBlocked || prevStashAddr =/= io.alloc_s0.bits.addr)
+    val stashPosLate = stashPosBlocked && hasMatTag && (!prevStashBlocked || prevStashAddr =/= io.alloc_s0.bits.addr)
+    io.stashHitPos := stashPosHit
+    io.stashLatePos := stashPosLate
+    when (io.alloc_s0.valid) {
+        prevStashBlocked := stashPosBlocked
+        prevStashAddr := io.alloc_s0.bits.addr
+    }.otherwise {
+        prevStashBlocked := false.B
+    }
 
     allocReg_s1.valid := io.alloc_s0.valid & !block_s0
     when(io.alloc_s0.valid) {
@@ -240,6 +284,8 @@ class PosSet(implicit p: Parameters) extends DJModule {
     HAssert.withEn(!VecInit(esVec.map(es => es.valid & es.tagVal & es.addr === io.updTag.bits.addr)).asUInt.orR, io.updTag.valid & io.updTag.bits.addrVal)
 
     ZJPerf.whenEnabled {
+        val perfSetName = if (perfSetId >= 0) perfSetId.toString else "shared"
+        val occupancy = PopCount(esVec.map(_.valid))
         val blockNoFree = io.alloc_s0.valid && !hasMatTag && !hasFree_s0
         val blockMatTag = io.alloc_s0.valid && hasMatTag && (
             io.alloc_s0.bits.isReq || (io.alloc_s0.bits.isSnp && !canNest_s0)
@@ -259,20 +305,37 @@ class PosSet(implicit p: Parameters) extends DJModule {
                 ("zj_pos_set_block_lock", blockLock),
                 ("zj_pos_set_block_req_pos", blockReqPoS),
                 ("zj_pos_set_req_pos_fire", reqPosFire),
-                ("zj_pos_set_req_pos_block", reqPoSBlock)
+                ("zj_pos_set_req_pos_block", reqPoSBlock),
+                (s"zj_pos_set_${perfSetName}_alloc_attempt", io.alloc_s0.valid),
+                (s"zj_pos_set_${perfSetName}_alloc_fire", allocReg_s1.valid && !io.retry_s1),
+                (s"zj_pos_set_${perfSetName}_alloc_block", io.alloc_s0.valid && block_s0),
+                (s"zj_pos_set_${perfSetName}_alloc_retry", allocReg_s1.valid && io.retry_s1),
+                (s"zj_pos_set_${perfSetName}_reqpos_fire", reqPosFire),
+                (s"zj_pos_set_${perfSetName}_reqpos_block", reqPoSBlock),
+                (s"zj_pos_set_${perfSetName}_hotspot_cycle", occupancy >= (posWays - 1).U),
+                (s"l3_prefetch_hitPos_set${perfSetName}", stashPosHit),
+                (s"l3_prefetch_late_pos_set${perfSetName}", stashPosLate)
             )
+        )
+        ZJPerf.distribution(
+            s"zj_pos_set_${perfSetName}_occupancy",
+            occupancy,
+            true.B,
+            HistogramRange.occupancy(posWays)
         )
     }
 }
 
-class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule {
+class PosTable(isTop: Boolean = false, perfBankId: Int = -1)(implicit p: Parameters) extends DJModule {
     override def isTopModule: Boolean = isTop
 
     val io = IO(new Bundle {
         val config  = new DJConfigIO()
         val dirBank = Input(UInt(dirBankBits.W))
 
-        val alloc_s0 = Flipped(Valid(new Addr with HasChiChannel))
+        val alloc_s0 = Flipped(Valid(new Addr with HasChiChannel {
+            val isStash = Bool()
+        }))
         val sleep_s1 = Output(Bool())
         val block_s1 = Output(Bool())
         val hnIdx_s1 = Output(new HnIndex)
@@ -288,13 +351,20 @@ class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
         val wakeup = Valid(new Addr)
 
         val getAddrVec = Vec(3, Flipped(new GetAddr()))
+        val probeAddr = Input(UInt(addrBits.W))
+        val probeHit = Output(Bool())
 
         val alrUsePoS = Output(UInt(log2Ceil(nrPoS + 1).W))
 
         val working = Output(Bool())
+        val stashHitPos = Output(UInt(log2Ceil(posSets + 1).W))
+        val stashLatePos = Output(UInt(log2Ceil(posSets + 1).W))
     })
 
-    val sets     = Seq.fill(posSets) { Module(new PosSet()) }
+    val sets     = (0 until posSets).map { i =>
+        val globalSetId = if (perfBankId >= 0) perfBankId * posSets + i else i
+        Module(new PosSet(globalSetId))
+    }
     val debugVec = WireInit(VecInit(sets.map(_.io.stateVec)))
     dontTouch(debugVec)
 
@@ -327,6 +397,14 @@ class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     HAssert(PopCount(sets.map(_.io.hnIdx_s1.valid)) <= 1.U)
     HAssert(PopCount(sets.map(_.io.wakeup.valid)) <= 1.U)
 
+    private val probeTag = io.probeAddr(addrBits - 1, offsetBits)
+    private val probeActive = sets.flatMap(_.io.stateVec).map(s =>
+        s.valid && s.tagVal && s.addr(addrBits - 1, offsetBits) === probeTag
+    ).reduce(_ || _)
+    private val probeAlloc = io.alloc_s0.valid &&
+        io.alloc_s0.bits.addr(addrBits - 1, offsetBits) === probeTag
+    io.probeHit := probeActive || probeAlloc
+
     io.alrUsePoS := PopCount(Cat(sets.flatMap(_.io.stateVec.map(_.valid))))
 
     val addrVec2 = Wire(Vec(posSets, Vec(posWays, UInt(addrBits.W))))
@@ -335,12 +413,40 @@ class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     dontTouch(addrVec2)
 
     io.working := Cat(sets.flatMap(_.io.stateVec.map(_.valid))).orR
+    io.stashHitPos := PopCount(sets.map(_.io.stashHitPos))
+    io.stashLatePos := PopCount(sets.map(_.io.stashLatePos))
+
+    ZJPerf.accumulate(
+        Seq(
+            "l3_prefetch_hitPos" -> io.stashHitPos,
+            "l3_prefetch_late_pos" -> io.stashLatePos
+        )
+    )
+
+    val setOccupancyVec = VecInit(sets.map(set => PopCount(set.io.stateVec.map(_.valid))))
+    val hotspotVec      = VecInit(setOccupancyVec.map(_ >= (posWays - 1).U))
+    val hotspotValid    = hotspotVec.asUInt.orR
+    val hotspotSet      = PriorityEncoder(hotspotVec.asUInt)
+    val perfBankName    = if (perfBankId >= 0) perfBankId.toString else "shared"
 
     ZJPerf.distribution(
         "zj_pos_table_occupancy",
         io.alrUsePoS,
         true.B,
         HistogramRange.occupancy(nrPoS)
+    )
+    ZJPerf.distribution(
+        s"zj_pos_bank_${perfBankName}_max_occupancy",
+        setOccupancyVec.reduce((a, b) => Mux(a > b, a, b)),
+        true.B,
+        HistogramRange.occupancy(posWays)
+    )
+    ZJPerf.histogram(
+        s"zj_pos_bank_${perfBankName}_hotspot_set",
+        hotspotSet,
+        hotspotValid,
+        0,
+        posSets.max(1)
     )
 
     HAssert.placePipe(1)

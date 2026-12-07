@@ -2,6 +2,7 @@ package dongjiang.backend
 
 import chisel3._
 import chisel3.experimental.BundleLiterals._
+import utility.Constantin
 import chisel3.util._
 import dongjiang._
 import dongjiang.backend.ReplaceState._
@@ -83,6 +84,7 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
 
     val io = IO(new Bundle {
         val config = new DJConfigIO()
+        val earlyReleaseNoWritebackPoS = Input(Bool())
 
         val alloc = Flipped(Decoupled(new ReplTask))
         val resp  = Decoupled(new HnTxnID)
@@ -122,6 +124,9 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
     val reg   = RegInit((new ReplTask with HasReplMes).Lit(_.state -> FREE, _.alrReplSF -> false.B))
     val alloc = WireInit(0.U.asTypeOf(reg))
     val next  = WireInit(reg)
+    val noWritebackPoSReleasePending = RegInit(false.B)
+    val noWritebackPoSReleased = RegInit(false.B)
+    val noWritebackVictim = RegInit(false.B)
 
     io.dbg.valid := reg.isValid
 
@@ -137,6 +142,7 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
         alloc.wriSF        := io.alloc.bits.wriSF
         alloc.wriLLC       := io.alloc.bits.wriLLC
         alloc.directAllocSF := io.alloc.bits.directAllocSF
+        alloc.llcPerfReqKind := io.alloc.bits.llcPerfReqKind
         alloc.hnTxnID      := io.alloc.bits.hnTxnID
         alloc.repl.hnTxnID := io.alloc.bits.hnTxnID
         alloc.qos          := io.alloc.bits.qos
@@ -171,6 +177,7 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
     io.writeDir.bits.llc.bits.metaVec     := reg.dir.llc.metaVec
     io.writeDir.bits.llc.bits.hnIdx       := reg.getHnIdx
     io.writeDir.bits.llc.bits.directAlloc := false.B
+    io.writeDir.bits.llc.bits.perfReqKind.foreach(_ := reg.llcPerfReqKind)
 
     io.writeDir.bits.sf.valid            := reg.wriSF
     io.writeDir.bits.sf.bits.addr        := reg.hnTxnID
@@ -269,18 +276,43 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
     io.dataTask.bits.dataVec     := DataVec.Full
     io.dataTask.bits.ds          := reg.ds
     io.dataTask.bits.qos         := reg.qos
-    io.cleanPoS.valid            := reg.isCleanPoS
+    // Directory response updates the replacement tag before early cleanup starts.
+    // New-line data and the directory way lock remain owned by the original ID.
+    io.cleanPoS.valid            := reg.isCleanPoS | noWritebackPoSReleasePending
     io.cleanPoS.bits.hnIdx       := Mux(reg.isCleanPosT, reg.getHnIdx, reg.repl.getHnIdx)
     io.cleanPoS.bits.channel     := Mux(reg.isCleanPosT, ChiChannel.SNP, Mux(reg.isReplSF, ChiChannel.SNP, ChiChannel.REQ))
     io.cleanPoS.bits.qos         := reg.qos
+    io.cleanPoS.bits.noWriteback := reg.isReplLLC & noWritebackVictim
 
     io.resp.valid        := reg.isRespCmt
     io.resp.bits.hnTxnID := reg.hnTxnID
 
     val cmRespData  = io.cmResp.bits.taskInst.valid & io.cmResp.bits.taskInst.channel === ChiChannel.DAT
-    val cmRespHit   = reg.isValid & io.cmResp.valid & io.cmResp.bits.hnTxnID === reg.repl.hnTxnID
+    // An early-released ID may already belong to another replacement transaction.
+    val cmRespHit = reg.isValid & !noWritebackPoSReleased & io.cmResp.valid &
+        io.cmResp.bits.hnTxnID === reg.repl.hnTxnID
     val dataRespHit = reg.isValid & io.dataResp.valid & io.dataResp.bits.hnTxnID === reg.hnTxnID
     val writeDirDoneHit = reg.isWaitWriDir & io.writeDirDone.valid & io.writeDirDone.bits.hnTxnID === reg.hnTxnID
+    val earlyNoWritebackPoSClean = noWritebackPoSReleasePending & io.cleanPoS.fire
+    val replacementPoSCleaned = noWritebackPoSReleased | earlyNoWritebackPoSClean
+
+    when(io.alloc.fire) {
+        noWritebackPoSReleasePending := false.B
+        noWritebackPoSReleased := false.B
+        noWritebackVictim := false.B
+    }.otherwise {
+        when(llcRespHit & (!needReplLLC || localCleanLLCVictim) & !reg.alrReplSF) {
+            noWritebackVictim := true.B
+            when(io.earlyReleaseNoWritebackPoS) {
+                noWritebackPoSReleasePending := true.B
+            }
+        }
+        when(earlyNoWritebackPoSClean) {
+            noWritebackPoSReleasePending := false.B
+            noWritebackPoSReleased := true.B
+        }
+    }
+
     switch(reg.state) {
 
         is(FREE) {
@@ -312,7 +344,13 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
         }
 
         is(RESPCMT) {
-            when(io.resp.fire) { next.state := Mux(reg.isReplSF, Mux(reg.needSnp, REQDB, CLEANPOSR), Mux(reg.isReplLLC, CLEANPOSR, FREE)) }
+            when(io.resp.fire) {
+                next.state := Mux(
+                    reg.isReplSF,
+                    Mux(reg.needSnp, REQDB, CLEANPOSR),
+                    Mux(reg.isReplLLC & !replacementPoSCleaned, CLEANPOSR, FREE)
+                )
+            }
         }
 
         is(REQDB) {
@@ -369,7 +407,10 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
     HAssert.withEn(reg.isReplLLC, reg.isValid & io.cmTaskVec(CMID.WRI).fire)
     HAssert.withEn(reg.isWaitRepl, reg.isValid & cmRespHit)
     HAssert.withEn(reg.isSaveData, reg.isValid & io.dataTask.fire)
-    HAssert.withEn(reg.isCleanPoS, reg.isValid & io.cleanPoS.fire)
+    HAssert.withEn(reg.isCleanPoS | noWritebackPoSReleasePending, reg.isValid & io.cleanPoS.fire)
+    HAssert.withEn(reg.isReplLLC & !reg.alrReplSF & !reg.isWaitDir, noWritebackPoSReleasePending)
+    HAssert.withEn(!noWritebackPoSReleased, earlyNoWritebackPoSClean)
+    HAssert.withEn(reg.hnTxnID =/= reg.repl.hnTxnID, noWritebackPoSReleasePending)
 
     val cmRespDirty = io.cmResp.bits.taskInst.resp.asTypeOf(new ChiResp).passDirty
     when(cmRespHit & cmRespData) {
@@ -447,6 +488,7 @@ class ReplaceCM(implicit p: Parameters) extends DJModule {
     })
 
     val entries = Seq.fill(nrReplaceCM) { Module(new ReplaceEntry()) }
+    val earlyReleaseNoWritebackPoS = Constantin.createRecord("llcNoWritebackVictimEarlyPoSRelease", initValue = true)
 
     ZJPerf.whenEnabled {
         ReqPerf.aggregateDistribution(
@@ -501,6 +543,7 @@ class ReplaceCM(implicit p: Parameters) extends DJModule {
 
     entries.foreach { e =>
         e.io.config      := io.config
+        e.io.earlyReleaseNoWritebackPoS := earlyReleaseNoWritebackPoS
         e.io.cmResp      := io.cmResp
         e.io.respDir     := io.respDir
         e.io.dataResp    := io.dataResp

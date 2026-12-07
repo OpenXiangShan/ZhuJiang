@@ -9,7 +9,9 @@ import dongjiang._
 import dongjiang.utils._
 import dongjiang.bundle._
 import xs.utils.debug.{HAssert, HardwareAssertion}
-import zhujiang.perf.ZJPerf
+import zhujiang.perf.{HistogramRange, ZJPerf}
+import xs.utils.GTimer
+import utility.{ChiselDB, Constantin}
 import xs.utils.sram.{DualPortSramTemplate, SinglePortSramTemplate}
 import freechips.rocketchip.util.ReplacementPolicy
 import xs.utils.mbist.MbistPipeline
@@ -51,7 +53,7 @@ class Shift(implicit p: Parameters) extends DJBundle {
 
 }
 
-class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) extends DJModule {
+class DirectoryBase(dirType: String, powerCtl: Boolean, perfBankId: Int = -1)(implicit p: Parameters) extends DJModule {
     override val desiredName = s"Directory${dirType.toUpperCase}"
     val param                = new DirParam(dirType)
     val repl                 = ReplacementPolicy.fromString("plru", param.ways)
@@ -59,11 +61,25 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val io = IO(new Bundle {
         val config  = Input(new DJConfigIO())
         val dirBank = Input(UInt(dirBankBits.W))
-        val read    = Flipped(Decoupled(new Addr(dirType) with HasPackHnIdx))
+        val read    = Flipped(Decoupled(new Addr(dirType) with HasPackHnIdx with HasLlcPerfReqKind))
         val write   = Flipped(Decoupled(new DirEntry(dirType) with HasPackHnIdx with HasDirectAlloc))
         val resp    = Valid(new DirEntry(dirType) with HasHnTxnID { val toRepl = Bool() })
         val unlock  = Flipped(Valid(new PackHnIdx))
+        val probe = Flipped(Decoupled(new Addr(dirType)))
+        val probeResp = Valid(Bool())
     })
+
+    // Probes share the SRAM port, but never own a directory way or update PLRU.
+    private val readPort = Wire(Decoupled(chiselTypeOf(io.read.bits)))
+    private val selectProbe = io.probe.valid && !io.read.valid
+    readPort.valid := io.read.valid || io.probe.valid
+    readPort.bits := io.read.bits
+    when(selectProbe) {
+        readPort.bits := 0.U.asTypeOf(readPort.bits)
+        readPort.bits.addr := io.probe.bits.addr
+    }
+    io.read.ready := readPort.ready
+    io.probe.ready := readPort.ready && !io.read.valid
 
     require(readDirLatency == 4)
     require(dirMuticycle == 2)
@@ -158,21 +174,26 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val reqSftReg = Reg(
         Vec(
             readDirLatency,
-            new DJBundle with HasAddr with HasPackHnIdx {
+                new DJBundle with HasAddr with HasPackHnIdx with HasLlcPerfReqKind {
                 override def addrType: String = dirType
+                val isProbe = Bool()
                 val metaVec  = Vec(param.nrMetas, new ChiState(dirType))
                 val wriWayOH = UInt(param.ways.W)
             }
         )
     )
-    when(io.write.fire | io.read.fire) {
-        reqSftReg.last.addr     := Mux(io.write.valid, io.write.bits.addr, io.read.bits.addr)
-        reqSftReg.last.hnIdx    := Mux(io.write.valid, io.write.bits.hnIdx, io.read.bits.hnIdx)
+    when(io.write.fire | readPort.fire) {
+        reqSftReg.last.isProbe := !io.write.valid && selectProbe
+        reqSftReg.last.addr     := Mux(io.write.valid, io.write.bits.addr, readPort.bits.addr)
+        reqSftReg.last.hnIdx    := Mux(io.write.valid, io.write.bits.hnIdx, readPort.bits.hnIdx)
         reqSftReg.last.wriWayOH := Mux(io.write.valid, io.write.bits.wayOH, 0.U)
         reqSftReg.last.metaVec  := Mux(io.write.valid, io.write.bits.metaVec, 0.U.asTypeOf(reqSftReg.last.metaVec))
+        if (dirType == "llc") {
+            reqSftReg.last.perfReqKind := Mux(io.write.valid, io.write.bits.perfReqKind.get, readPort.bits.perfReqKind)
+        }
     }
     reqSftReg.zipWithIndex.foreach { case (sft, i) =>
-        if (i > 0) { when(shiftReg.req.orR | io.read.fire | io.write.fire) { reqSftReg(i - 1) := sft } }
+        if (i > 0) { when(shiftReg.req.orR | readPort.fire | io.write.fire) { reqSftReg(i - 1) := sft } }
     }
 
     val replMes_d2   = Wire(UInt(repl.nBits.W))
@@ -227,10 +248,10 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val writeHit_d0         = io.write.fire & io.write.bits.hit
     val wriNoHit_d0         = io.write.fire & !io.write.bits.hit & !io.write.bits.directAlloc
     val writeAny_d0         = writeHit_d0 | writeDirectAlloc_d0 | wriNoHit_d0
-    val read_d0             = io.read.fire
+    val read_d0             = readPort.fire
     val repl_d0             = shiftReg.updTagMeta_d4
 
-    val reqSet_d0 = Mux(repl_d0, req_d4.Addr.set, Mux(io.write.valid, io.write.bits.Addr.set, io.read.bits.Addr.set))
+    val reqSet_d0 = Mux(repl_d0, req_d4.Addr.set, Mux(io.write.valid, io.write.bits.Addr.set, readPort.bits.Addr.set))
 
     val wriMask_d0    = Mux(repl_d0, selWayOHReg_d4, io.write.bits.wayOH)
     val wriMetaVec_d0 = Mux(repl_d0, req_d4.metaVec, io.write.bits.metaVec)
@@ -257,15 +278,16 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     HardwareAssertion(!(shiftReg.read & shiftReg.write).orR)
     HardwareAssertion.withEn((shiftReg.repl & shiftReg.req).orR, shiftReg.repl.orR)
 
-    io.read.ready  := resetDoneReg & shiftReg.tagMetaReady & !shiftReg.replWillWrite & !io.write.valid
+    readPort.ready  := resetDoneReg & shiftReg.tagMetaReady & !shiftReg.replWillWrite & !io.write.valid
     io.write.ready := resetDoneReg & shiftReg.tagMetaReady & !shiftReg.replWillWrite
     HardwareAssertion.withEn(metaArray.io.req.ready, shiftReg.updTagMeta_d4)
     HardwareAssertion.withEn(tagArray.io.req.ready, shiftReg.updTagMeta_d4)
 
     replArray.io.rreq.valid := (writeAny_d0 | read_d0) & resetDoneReg
-    replArray.io.rreq.bits  := Mux(io.write.valid, io.write.bits.Addr.set, io.read.bits.Addr.set)
+    replArray.io.rreq.bits  := Mux(io.write.valid, io.write.bits.Addr.set, readPort.bits.Addr.set)
 
-    replArray.io.wreq.valid        := shiftReg.wriUpdRepl_d4 | shiftReg.updTagMeta_d4 | (shiftReg.outDirResp_d4 & readHitReg_d4)
+    replArray.io.wreq.valid := shiftReg.wriUpdRepl_d4 | shiftReg.updTagMeta_d4 |
+        (shiftReg.outDirResp_d4 & readHitReg_d4 & !req_d4.isProbe)
     replArray.io.wreq.bits.addr    := req_d4.Addr.set
     replArray.io.wreq.bits.data(0) := newReplMesReg_d4
     HardwareAssertion.withEn(replArray.io.rreq.ready, replArray.io.rreq.valid)
@@ -308,6 +330,8 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     metaValVec_d3 := metaResp_d3.map(meta => Cat(meta.map(_.isValid)).orR)
     invalidVec_d3 := metaValVec_d3.zip(useWayVecReg_d3.asBools).map { case (m, u) => !m & !u }
     val hasInvalid_d3 = invalidVec_d3.reduce(_ | _)
+    val occupancyReg_d4 = RegEnable(PopCount(metaValVec_d3), shiftReg.req(D3))
+    val setFullReg_d4   = RegEnable(!hasInvalid_d3, shiftReg.req(D3))
     val hitVec_d3     = tagHitVec_d3.zip(metaValVec_d3).map { case (a, b) => a & b }
     val hit_d3        = hitVec_d3.reduce(_ | _)
     readHit_d3 := shiftReg.read(D3) & hit_d3
@@ -334,7 +358,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     dontTouch(hasInvalid_d3)
     dontTouch(hitWay_d3)
     dontTouch(invWay_d3)
-    HardwareAssertion.withEn(RegNext(hasUnuseWay_d2), !hit_d3 & shiftReg.read(D3))
+    HardwareAssertion.withEn(RegNext(hasUnuseWay_d2), !hit_d3 & shiftReg.read(D3) & !req_d3.isProbe)
 
     selWayOH_d3     := UIntToOH(selWay_d3)
     resp_d3.addr    := addrVec_d3(selWay_d3).addr
@@ -343,13 +367,97 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     resp_d3.metaVec := metaResp_d3(selWay_d3)
     resp_d3.hnTxnID := req_d3.hnIdx.getTxnID
     resp_d3.toRepl  := shiftReg.repl(D3)
+    resp_d3.perfReqKind.foreach(_ := req_d3.perfReqKind)
 
     newReplMes_d3 := repl.get_next_state(replMesReg_d3, OHToUInt(Mux(shiftReg.wriUpdRepl_d3, req_d3.wriWayOH, selWayOH_d3)))
 
-    val read_d3     = shiftReg.read(D3) & !shiftReg.write(D3) & !shiftReg.repl(D3)
+    val read_d3     = shiftReg.read(D3) & !shiftReg.write(D3) & !shiftReg.repl(D3) & !req_d3.isProbe
     val write_d3    = !shiftReg.read(D3) & shiftReg.write(D3) & !shiftReg.repl(D3)
     val readRepl_d3 = shiftReg.read(D3) & !shiftReg.write(D3) & shiftReg.repl(D3)
     val wriRepl_d3  = !shiftReg.read(D3) & shiftReg.write(D3) & shiftReg.repl(D3)
+
+    if (dirType == "llc") {
+        val traceEnable = Constantin.createRecord("zj_llc_trace_enable", initValue = false)
+        val perfTimer   = GTimer()
+        val installStash = wriNoHit_d0 && io.write.bits.perfReqKind.get === LlcPerfReqKind.StashPrefetch
+        val lookupHit    = read_d3 && hit_d3
+        val lookupMiss   = read_d3 && !hit_d3
+        val lookupStash  = req_d3.perfReqKind === LlcPerfReqKind.StashPrefetch
+        val victimValid  = readRepl_d3 && metaValVec_d3(selWay_d3)
+        val lookupMeta   = metaResp_d3(hitWay_d3).head
+        val victimMeta   = metaResp_d3(selWay_d3).head
+        val stashVictim  = victimValid && victimMeta.stashPrefetched.get && !victimMeta.stashAccessed.get
+        val usedStashVictim = victimValid && victimMeta.stashPrefetched.get && victimMeta.stashAccessed.get
+
+        ZJPerf.accumulate(
+            Seq(
+                ("zj_llc_lookup_hit", lookupHit),
+                ("zj_llc_lookup_miss", lookupMiss),
+                ("l3_prefetch_hitCache", lookupHit && lookupStash),
+                ("l3_prefetch_late_cache", lookupHit && lookupStash),
+                ("zj_llc_stash_lookup_miss", lookupMiss && lookupStash),
+                ("zj_llc_ordinary_lookup_hit", lookupHit && !lookupStash),
+                ("zj_llc_ordinary_lookup_miss", lookupMiss && !lookupStash),
+                ("zj_llc_stash_install", installStash),
+                ("zj_llc_set_full_on_miss", lookupMiss && !hasInvalid_d3),
+                ("zj_llc_repl_on_miss", readRepl_d3),
+                ("zj_llc_victim_valid", victimValid),
+                ("zj_llc_victim_invalid", readRepl_d3 && !metaValVec_d3(selWay_d3)),
+                ("l3_prefetch_useless", stashVictim),
+                ("zj_llc_stash_used_victim", usedStashVictim)
+            )
+        )
+        ZJPerf.histogram("zj_llc_set_occupancy", PopCount(metaValVec_d3), read_d3, 0, param.ways + 1)
+        val replacementSetStep = 1
+        ZJPerf.histogram(s"zj_llc_replacement_set_region_bank$perfBankId",
+            reqSet_d3, victimValid, 0, param.sets, replacementSetStep)
+
+        val lifecycleTable = ChiselDB.createRuntimeGatedTable(s"ZJ_LLC_Lifecycle_bank$perfBankId", new LlcPerfDbEntry)
+        def initDbEntry(entry: LlcPerfDbEntry, lineAddr: UInt, tag: UInt, set: UInt, way: UInt, event: Int): Unit = {
+            entry.cycle       := perfTimer
+            entry.hnfBank     := io.config.bankId
+            entry.dirBank     := io.dirBank
+            entry.setIdx      := set
+            entry.way         := way
+            entry.tag         := tag
+            entry.lineAddr    := lineAddr
+            entry.eventType   := event.U
+            entry.requestKind := LlcPerfReqKind.Ordinary
+            entry.lineSource  := LlcPerfReqKind.Ordinary
+            entry.lineUsed    := false.B
+            entry.age         := 0.U
+            entry.victimValid := false.B
+            entry.setFull     := !hasInvalid_d3
+            entry.occupancy   := PopCount(metaValVec_d3)
+        }
+        val installEntry = Wire(new LlcPerfDbEntry)
+        initDbEntry(installEntry, Cat(req_d4.addr(addrBits - 1, offsetBits), 0.U(offsetBits.W)), req_d4.Addr.llcTag, req_d4.Addr.llcSet, OHToUInt(selWayOHReg_d4), 0)
+        installEntry.requestKind := req_d4.perfReqKind
+        installEntry.lineSource  := Mux(req_d4.metaVec.head.stashPrefetched.get, LlcPerfReqKind.StashPrefetch, LlcPerfReqKind.Ordinary)
+        installEntry.lineUsed    := req_d4.metaVec.head.stashAccessed.get
+
+        val lookupEntry = Wire(new LlcPerfDbEntry)
+        initDbEntry(lookupEntry, Cat(req_d3.addr(addrBits - 1, offsetBits), 0.U(offsetBits.W)), req_d3.Addr.llcTag, reqSet_d3, Mux(hit_d3, hitWay_d3, selWay_d3), 1)
+        lookupEntry.eventType   := Mux(hit_d3, 1.U, 3.U)
+        lookupEntry.requestKind := req_d3.perfReqKind
+        lookupEntry.lineSource  := Mux(hit_d3 && lookupMeta.stashPrefetched.get, LlcPerfReqKind.StashPrefetch, LlcPerfReqKind.Ordinary)
+        lookupEntry.lineUsed    := hit_d3 && lookupMeta.stashAccessed.get
+        lookupEntry.age         := Mux(hit_d3 && lookupMeta.stashPrefetched.get, perfTimer - lookupMeta.stashInstallCycle.get, 0.U)
+
+        val evictEntry = Wire(new LlcPerfDbEntry)
+        initDbEntry(evictEntry, addrVec_d3(selWay_d3).addr, addrVec_d3(selWay_d3).Addr.llcTag, reqSet_d3, selWay_d3, 2)
+        evictEntry.requestKind := req_d3.perfReqKind
+        evictEntry.lineSource  := Mux(victimValid && victimMeta.stashPrefetched.get, LlcPerfReqKind.StashPrefetch, LlcPerfReqKind.Ordinary)
+        evictEntry.lineUsed    := victimValid && victimMeta.stashAccessed.get
+        evictEntry.age         := Mux(victimValid && victimMeta.stashPrefetched.get, perfTimer - victimMeta.stashInstallCycle.get, 0.U)
+        evictEntry.victimValid := victimValid
+
+        val dbPrefix = s"ZJ_LLC_bank$perfBankId"
+        // eventType 0=install, 1=hit, 2=replacement attempt, 3=miss; victimValid marks an actual eviction.
+        lifecycleTable.log(installEntry, traceEnable && repl_d0 && req_d4.metaVec.head.isValid, dbPrefix, clock, reset)
+        lifecycleTable.log(lookupEntry, traceEnable && read_d3, dbPrefix, clock, reset)
+        lifecycleTable.log(evictEntry, traceEnable && readRepl_d3, dbPrefix, clock, reset)
+    }
     if (dirType == "sf") {
         pendingAllocValid_d3 := read_d3 & !hit_d3 & hasInvalid_d3
     }
@@ -363,7 +471,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
             hnIdx.pos.way := j.U
 
             val unLockHit = io.unlock.valid & io.unlock.bits.hnIdx.asUInt === hnIdx.asUInt
-            val reqHit    = shiftReg.req(D3) & req_d3.hnIdx.asUInt === hnIdx.asUInt
+            val reqHit    = shiftReg.req(D3) & !req_d3.isProbe & req_d3.hnIdx.asUInt === hnIdx.asUInt
             val readMiss  = read_d3 & reqHit & !hit_d3
             val readHit   = read_d3 & reqHit & hit_d3
             val write     = write_d3 & reqHit
@@ -409,7 +517,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         }
     }
     HAssert.withEn(PopCount(unLockHitVec2.flatten) === 1.U, io.unlock.valid & io.unlock.bits.hnIdx.dirBank === io.dirBank & (io.unlock.bits.hnIdx.pos.way < lockWays.U))
-    HAssert.withEn(PopCount(reqHitVec2.flatten) === 1.U, shiftReg.req(D3))
+    HAssert.withEn(PopCount(reqHitVec2.flatten) === 1.U, shiftReg.req(D3) & !req_d3.isProbe)
 
     if (dirType == "sf") {
         reservationTable.zipWithIndex.foreach { case (reservationSet, i) =>
@@ -449,7 +557,9 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         lockTable := lockNext
     }
 
-    io.resp.valid := shiftReg.outDirResp_d4
+    io.probeResp.valid := shiftReg.outDirResp_d4 & req_d4.isProbe
+    io.probeResp.bits := respReg_d4.hit
+    io.resp.valid := shiftReg.outDirResp_d4 & !req_d4.isProbe
     io.resp.bits  := respReg_d4
 
     HAssert.withEn(!io.write.bits.hit, io.write.valid && io.write.bits.directAlloc)
@@ -459,12 +569,29 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     }
 
     ZJPerf.whenEnabled {
+        // Break down read_stall causes (mutually exclusive outside reset):
+        //   by_write : a directory update is pending and writes have priority
+        //   by_replwr: the replacement path is about to write (repl/read overlap)
+        //   by_sram  : the multi-cycle SRAM port is still occupied (tagMetaReady=0)
+        // write_stall is classified similarly, with by_replwr taking priority.
+        val readStall     = io.read.valid && !io.read.ready
+        val stallByWrite  = readStall && io.write.valid
+        val stallByReplWr = readStall && !io.write.valid && shiftReg.replWillWrite
+        val stallBySram   = readStall && !io.write.valid && !shiftReg.replWillWrite && resetDoneReg && !shiftReg.tagMetaReady
+        val writeStall    = io.write.valid && !io.write.ready
+        val wStallByRepl  = writeStall && shiftReg.replWillWrite
+        val wStallBySram  = writeStall && !shiftReg.replWillWrite && resetDoneReg && !shiftReg.tagMetaReady
         ZJPerf.accumulate(
             Seq(
                 ("zj_dirbase_read_fire", io.read.fire),
-                ("zj_dirbase_read_stall", io.read.valid && !io.read.ready),
+                ("zj_dirbase_read_stall", readStall),
+                (s"zj_dirbase_${dirType}_read_stall_by_write", stallByWrite),
+                (s"zj_dirbase_${dirType}_read_stall_by_replwr", stallByReplWr),
+                (s"zj_dirbase_${dirType}_read_stall_by_sram", stallBySram),
                 ("zj_dirbase_write_fire", io.write.fire),
-                ("zj_dirbase_write_stall", io.write.valid && !io.write.ready),
+                ("zj_dirbase_write_stall", writeStall),
+                (s"zj_dirbase_${dirType}_write_stall_by_replwr", wStallByRepl),
+                (s"zj_dirbase_${dirType}_write_stall_by_sram", wStallBySram),
                 ("zj_dirbase_d3_read_miss", read_d3 && !hit_d3),
                 ("zj_dirbase_d3_read_hit", read_d3 && hit_d3),
                 (s"zj_dirbase_${dirType}_d3_read_repl", readRepl_d3),

@@ -84,6 +84,13 @@ case class ZJPerfAccumulateSpec(
     ownerPath: String = ""
 ) extends ZJPerfEventSpec
 
+case class ZJPerfSnapshotSpec(
+    name: String,
+    level: ZJPerfLevel.Value,
+    ownerId: Int,
+    ownerPath: String = ""
+) extends ZJPerfEventSpec
+
 case class ZJPerfMaxSpec(
     name: String,
     level: ZJPerfLevel.Value,
@@ -123,6 +130,8 @@ class ZJPerfExport(val specs: Seq[ZJPerfEventSpec]) extends Bundle {
 
 // Backend-independent operations used by one performance instrumentation scope.
 trait ZJPerfBackendScope {
+    def snapshot(name: String, value: UInt)(implicit p: Parameters): Unit
+
     def accumulate(name: String, value: UInt, level: ZJPerfLevel.Value)(implicit p: Parameters): Unit
 
     def max(name: String, value: UInt, enable: Bool, level: ZJPerfLevel.Value)(implicit p: Parameters): Unit
@@ -176,6 +185,16 @@ object ZhuJiangLocalPerfBackend extends ZJPerfBackend {
 
         override def accumulate(name: String, value: UInt, level: ZJPerfLevel.Value)(implicit p: Parameters): Unit =
             if (levelEnabled(level)) LocalXSPerfAccumulate(name, value)
+
+        override def snapshot(name: String, value: UInt)(implicit p: Parameters): Unit = {
+            val helper = Module(new xs.utils.perf.LogPerfHelper)
+            val start = RegInit(0.U(64.W))
+            when(helper.io.clean) { start := value }
+            when(helper.io.dump) {
+                xs.utils.perf.XSPerfPrint(p"${name}_live_start, $start\n")(helper.io)
+                xs.utils.perf.XSPerfPrint(p"${name}_live_end, $value\n")(helper.io)
+            }
+        }
 
         override def max(
             name: String,
@@ -256,6 +275,8 @@ private class ScopedPerf(kind: ZJPerfScopeKind) {
 
     def accumulate(events: Seq[(String, UInt)])(implicit p: Parameters): Unit =
         events.foreach { case (perfName, perfCnt) => accumulate(perfName, perfCnt) }
+
+    def snapshot(name: String, value: UInt)(implicit p: Parameters): Unit = scope.snapshot(name, value)
 
     def max(
         perfName: String,
@@ -338,6 +359,9 @@ object ZJPerf {
 
     def accumulate(events: => Seq[(String, UInt)])(implicit p: Parameters): Unit =
         if (enabled) currentScope.accumulate(events)
+
+    def snapshot(name: String, value: => UInt)(implicit p: Parameters): Unit =
+        if (enabled) currentScope.snapshot(name, value)
 
     def max(
         perfName: String,

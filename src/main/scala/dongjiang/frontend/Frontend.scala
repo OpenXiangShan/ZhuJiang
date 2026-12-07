@@ -15,8 +15,9 @@ import dongjiang.frontend.decode.{CommitCode, Operations}
 import xs.utils.queue.FastQueue
 import xs.utils.GTimer
 import zhujiang.perf.ZJPerf
+import zhujiang.chi.ReqOpcode.StashOnceShared
 
-class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule {
+class Frontend(isTop: Boolean = false, perfBankId: Int = -1)(implicit p: Parameters) extends DJModule {
     override def isTopModule: Boolean = isTop
 
     private def bufferReqWithIngressCycle(rxReq: DecoupledIO[ReqFlit]): DecoupledIO[TimedReqFlit] = {
@@ -49,8 +50,10 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
         val fastData = Decoupled(new DataTask)
         val cleanDB  = Decoupled(new HnTxnID with HasDataVec)
 
-        val readDir = Decoupled(new Addr with HasPackHnIdx)
+        val readDir = Decoupled(new Addr with HasPackHnIdx with HasLlcPerfReqKind)
         val respDir = Flipped(Valid(new DirMsg))
+        val prefetchProbeAddr = Input(UInt(addrBits.W))
+        val prefetchProbeBusy = Output(Bool())
 
         val cmtTask = Valid(new CommitTask with HasHnTxnID)
 
@@ -65,6 +68,7 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
         val fastResp = Decoupled(new RespFlit)
 
         val alrUsePoS = Output(UInt(log2Ceil(nrPoS + 1).W))
+        val snAdmitDemandOnly = Input(Bool())
 
         val working = Output(Bool())
     })
@@ -73,12 +77,14 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     val hpr2Task = Module(new ReqToChiTask())
     val snp2Task = if (hasBBN) Some(Module(new SnpToChiTask())) else None
 
-    val hprTaskBuf = Module(new TaskBuffer(nrHprTaskBuf, sort = true))
-    val reqTaskBuf = Module(new TaskBuffer(nrReqTaskBuf, sort = true))
-    val snpTaskBuf = if (hasBBN) Some(Module(new TaskBuffer(nrSnpTaskBuf, sort = false))) else None
+    val hprTaskBuf = Module(new TaskBuffer(nrHprTaskBuf, sort = true, perfName = "hpr"))
+    val reqTaskBuf = Module(new TaskBuffer(nrReqTaskBuf, sort = true, perfName = "req"))
+    val snpTaskBuf = if (hasBBN) Some(Module(new TaskBuffer(nrSnpTaskBuf, sort = false, perfName = "snp"))) else None
 
-    val posAlloc_s0 = Wire(Valid(new Addr with HasChiChannel))
-    val posTable    = Module(new PosTable())
+    val posAlloc_s0 = Wire(Valid(new Addr with HasChiChannel {
+        val isStash = Bool()
+    }))
+    val posTable    = Module(new PosTable(perfBankId = perfBankId))
     val block       = Module(new Block())
 
     val pipe = Module(new Pipe(chiselTypeOf(block.io.task_s1.bits), readDirLatency - 1))
@@ -92,6 +98,15 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     decode.io.config   := io.config
 
     posTable.io.dirBank := io.dirBank
+    posTable.io.probeAddr := io.prefetchProbeAddr
+    private val taskBuffers = Seq(reqTaskBuf, hprTaskBuf) ++ snpTaskBuf.toSeq
+    taskBuffers.foreach(_.io.probeAddr := io.prefetchProbeAddr)
+    private val ingressProbeHit = Seq(io.rxReq, io.rxHpr).map(req => req.valid &&
+        req.bits.Addr(addrBits - 1, offsetBits) === io.prefetchProbeAddr(addrBits - 1, offsetBits)
+    ).reduce(_ || _)
+    io.prefetchProbeBusy := posTable.io.probeHit || taskBuffers.map(_.io.probeHit).reduce(_ || _) ||
+        ingressProbeHit || (io.readDir.valid &&
+        io.readDir.bits.addr(addrBits - 1, offsetBits) === io.prefetchProbeAddr(addrBits - 1, offsetBits))
 
     io.getAddrVec.zip(posTable.io.getAddrVec).foreach { case (a, b) => a <> b }
     io.reqDB_s1      <> block.io.reqDB_s1
@@ -131,6 +146,7 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
         snp2Task.get.io.rxSnp  <> FastQueue(io.rxSnp.get)
 
         snpTaskBuf.get.io.chiTaskIn <> snp2Task.get.io.chiTask
+        snpTaskBuf.get.io.demandOnly := false.B
         snpTaskBuf.get.io.retry_s1  := block.io.retry_s1
         snpTaskBuf.get.io.sleep_s1  := DontCare
         snpTaskBuf.get.io.wakeup    := DontCare
@@ -145,6 +161,7 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     }
     posAlloc_s0.valid     := block.io.chiTask_s0.valid
     posAlloc_s0.bits.addr := block.io.chiTask_s0.bits.addr
+    posAlloc_s0.bits.isStash := block.io.chiTask_s0.bits.chi.reqIs(StashOnceShared)
     posTable.io.alloc_s0  := posAlloc_s0
     posTable.io.retry_s1  := block.io.retry_s1
     posTable.io.clean     := io.cleanPoS
@@ -153,6 +170,11 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
 
     require(!hasBBN, "TODO: connect snpTaskBuf.io.chiTask_s0")
     val selectReq = !hprTaskBuf.io.chiTask_s0.valid & !hprTaskBuf.io.lockTask
+    // The RN now drops low-confidence prefetch at the source by accuracy tier,
+    // so parking low-QoS tasks here only occupies TaskBuffer entries and
+    // raises demand latency. Keep admission fair.
+    reqTaskBuf.io.demandOnly := false.B
+    hprTaskBuf.io.demandOnly := false.B
     reqTaskBuf.io.chiTask_s0.ready := selectReq
     hprTaskBuf.io.chiTask_s0.ready := true.B
     block.io.chiTask_s0.valid      := Mux(selectReq, reqTaskBuf.io.chiTask_s0.valid, hprTaskBuf.io.chiTask_s0.valid)

@@ -4,6 +4,7 @@ import chisel3._
 import chisel3.experimental.hierarchy.{instantiable, public}
 import chisel3.util._
 import dongjiang.DongJiang
+import utility.Constantin
 import org.chipsalliance.cde.config.Parameters
 import xijiang.router.base.DeviceIcnBundle
 import xijiang.{Node, NodeType}
@@ -14,9 +15,14 @@ import xs.utils.mbist.MbistInterface
 import xs.utils.sram.{SramCtrlBundle, SramHelper}
 import zhujiang.chi.FlitHelper.{connIcn, hwaConn}
 import zhujiang.chi._
+import zhujiang.chi.ReqOpcode.PrefetchTgt
 import zhujiang.perf.ZJPerf
 import zhujiang.utils.DoubleCounterClockGate
 import zhujiang.{ZJDftWires, ZJRawModule}
+
+object HomePrefetchProbePolicy {
+    def shouldFilter(llcHit: Bool, sfHit: Bool, busy: Bool): Bool = !busy && (llcHit || sfHit)
+}
 
 @instantiable
 class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) extends ZJRawModule with ImplicitClock with ImplicitReset {
@@ -77,14 +83,89 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
     hnx.io.ramPwrCtl.ret        := false.B
     hnx.io.ramPwrCtl.stop       := false.B
 
+    // PrefetchTgt is a request-only RN-to-SN hint. Convert the physical
+    // REQ/HPR ring to ERQ without allocating any DongJiang transaction.
+    private val requestChannels = nodes.head.ejects.filter(c => c == "REQ" || (c == "HPR" && hasHprRing))
+    private val hermesArb = Module(new Arbiter(new HReqFlit, requestChannels.size))
+    private val hermesQueue = Module(new Queue(new HReqFlit, entries = 8))
+    // Sample the mode at ingress; an outstanding probe keeps its handshake.
+    private val probeEnable = Constantin.createRecord("snPrefetchHnProbeEnable", initValue = true)
+    private val probeQueue = Module(new Queue(new Bundle {
+        val req = new HReqFlit
+        val probe = Bool()
+    }, entries = 8))
+    private val probePending = RegInit(false.B)
+    private val probeReq = Reg(new HReqFlit)
+    // Hints may be discarded under pressure; they must not hold up demand ingress.
+    probeQueue.io.enq.valid := hermesArb.io.out.valid
+    probeQueue.io.enq.bits.req := hermesArb.io.out.bits
+    probeQueue.io.enq.bits.probe := probeEnable.orR
+    hermesArb.io.out.ready := true.B
+    hnx.io.prefetchProbe.valid := probeQueue.io.deq.valid && probeQueue.io.deq.bits.probe && !probePending
+    hnx.io.prefetchProbe.bits := probeQueue.io.deq.bits.req.Addr
+    probeQueue.io.deq.ready := !probePending && Mux(probeQueue.io.deq.bits.probe, hnx.io.prefetchProbe.ready, true.B)
+    when(hnx.io.prefetchProbe.fire) {
+        probePending := true.B
+        probeReq := probeQueue.io.deq.bits.req
+    }
+    private val probeResp = hnx.io.prefetchProbeResp
+    private val probeFiltered = HomePrefetchProbePolicy.shouldFilter(
+        probeResp.bits.llcHit, probeResp.bits.sfHit, probeResp.bits.busy)
+    private val bypassHint = probeQueue.io.deq.valid && !probeQueue.io.deq.bits.probe && !probePending
+    hermesQueue.io.enq.valid := bypassHint || (probePending && probeResp.valid && !probeFiltered)
+    hermesQueue.io.enq.bits := Mux(bypassHint, probeQueue.io.deq.bits.req, probeReq)
+    when(probeResp.valid) {
+        probePending := false.B
+        HAssert(probePending)
+    }
+    // Keep the gated directory clock alive for queued and outstanding probes.
+    cg.io.inbound := inbound || probeQueue.io.deq.valid || probePending
+    ZJPerf.accumulate(Seq(
+        ("zj_prefetchtgt_probe_received", hermesArb.io.out.fire),
+        ("zj_prefetchtgt_probe_ingress_drop", probeQueue.io.enq.valid && !probeQueue.io.enq.ready),
+        ("zj_prefetchtgt_probe_lookup", hnx.io.prefetchProbe.fire),
+        ("zj_prefetchtgt_probe_llc_hit", probeResp.valid && !probeResp.bits.busy && probeResp.bits.llcHit),
+        ("zj_prefetchtgt_probe_sf_hit",
+            probeResp.valid && !probeResp.bits.busy && !probeResp.bits.llcHit && probeResp.bits.sfHit),
+        (
+            "zj_prefetchtgt_probe_inflight",
+            probeResp.valid && probeResp.bits.busy
+        ),
+        ("zj_prefetchtgt_probe_miss", probeResp.valid && !probeResp.bits.busy && !probeFiltered),
+        ("zj_prefetchtgt_bypass", bypassHint),
+        ("zj_prefetchtgt_probe_forward_drop", hermesQueue.io.enq.valid && !hermesQueue.io.enq.ready),
+        ("zj_prefetchtgt_probe_sent", hermesQueue.io.deq.fire)
+    ))
+
     for (chn <- nodes.head.ejects.filterNot(_ == "DBG").filterNot(n => n == "HPR" && !hasHprRing)) {
         val rxSeq = hnxLans.map(_.tx.bundleMap(chn))
+        val incoming = Wire(Decoupled(rxSeq.head.bits.cloneType))
         if (rxSeq.size == 1) {
-            hnx.io.lan.rx.bundleMap(chn) <> rxSeq.head
+            incoming <> rxSeq.head
         } else {
             val arb = ResetRRArbiter(rxSeq.head.bits.cloneType, rxSeq.size)
             arb.io.in.zip(rxSeq).foreach({ case (a, b) => a <> b })
-            hnx.io.lan.rx.bundleMap(chn) <> arb.io.out
+            incoming <> arb.io.out
+        }
+        val homeInput = hnx.io.lan.rx.bundleMap(chn)
+        if (requestChannels.contains(chn)) {
+            val req = incoming.bits.asTypeOf(new RReqFlit)
+            val isHermes = req.Opcode === PrefetchTgt
+            val bypass = hermesArb.io.in(requestChannels.indexOf(chn))
+            bypass.valid := incoming.valid && isHermes
+            bypass.bits := 0.U.asTypeOf(new HReqFlit)
+            for ((name, field) <- req.elements) {
+                bypass.bits.elements(name) := field
+            }
+            bypass.bits.TxnID := 0.U
+            bypass.bits.ExpCompAck := false.B
+            bypass.bits.ReturnNID.get := 0.U
+            bypass.bits.ReturnTxnID.get := 0.U
+            homeInput.valid := incoming.valid && !isHermes
+            homeInput.bits := incoming.bits
+            incoming.ready := Mux(isHermes, bypass.ready, homeInput.ready)
+        } else {
+            homeInput <> incoming
         }
     }
     private val erqTgt = Wire(UInt(niw.W))
@@ -92,7 +173,18 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
     private val mems = zjParams.island.filter(n => n.nodeType == NodeType.S)
     for (chn <- nodes.head.injects.filterNot(_ == "DBG").filterNot(n => n == "HPR" && !hasHprRing)) {
         val txBdSeq = hnxLans.map(_.rx.bundleMap(chn))
-        val txBd    = hnx.io.lan.tx.bundleMap(chn)
+        val homeOutput = hnx.io.lan.tx.bundleMap(chn)
+        val txBd = Wire(Decoupled(homeOutput.bits.cloneType))
+        if (chn == "ERQ") {
+            val arb = ResetRRArbiter(homeOutput.bits.cloneType, 2)
+            arb.io.in(0) <> homeOutput
+            arb.io.in(1).valid := hermesQueue.io.deq.valid
+            arb.io.in(1).bits := hermesQueue.io.deq.bits.asTypeOf(homeOutput.bits)
+            hermesQueue.io.deq.ready := arb.io.in(1).ready
+            txBd <> arb.io.out
+        } else {
+            txBd <> homeOutput
+        }
         val tgt = if (chn == "ERQ" && mems.nonEmpty) {
             val addr     = txBd.bits.asTypeOf(new HReqFlit).Addr.asTypeOf(new ReqAddrBundle)
             val memSelOH = mems.map(m => m.addrCheck(addr, io.ci))
