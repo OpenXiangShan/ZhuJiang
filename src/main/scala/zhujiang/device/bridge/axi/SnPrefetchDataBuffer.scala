@@ -14,7 +14,7 @@ class SnPrefetchDataBuffer(
     ageCycles: Int = 4095
 ) extends Module {
     require(entries >= ways && isPow2(entries) && isPow2(ways) && ways >= 2)
-    require(enhanced > 0 && enhanced < total)
+    require(enhanced > 0 && enhanced <= total)
     require(ageCycles > 0)
     private val sets = entries / ways
     private val slotBits = log2Ceil(entries)

@@ -32,11 +32,9 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val _axiP     = node.axiDevParams.get.extPortParams.getOrElse(AxiParams(idBits = log2Ceil(node.outstanding)))
     private val axiParams = _axiP.copy(dataBits = dw, addrBits = raw)
     private val hermesEntries = node.axiDevParams.get.hermesEntries
-    private val hermesOutstanding = node.axiDevParams.get.hermesOutstanding
-    private val hermesIdBase = node.outstanding - hermesOutstanding
-    require(hermesOutstanding > 0 && hermesIdBase > 0)
-    require(hermesOutstanding <= hermesEntries)
-    private def isHermesId(id: UInt): Bool = id >= hermesIdBase.U && id < node.outstanding.U
+    // Every CM may own a speculative read; data-cache capacity is independent.
+    private val prefetchOwners = node.outstanding
+    require(prefetchOwners > 0)
 
     val icn     = IO(new DeviceIcnBundle(node))
     val axi     = IO(new AxiBundle(axiParams))
@@ -79,7 +77,7 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         arHeld := false.B
     }
     private val prefetchData = Module(new SnPrefetchDataBuffer(
-        axiParams, node.outstanding, hermesOutstanding, hermesEntries,
+        axiParams, node.outstanding, prefetchOwners, hermesEntries,
         node.axiDevParams.get.hermesWays, node.axiDevParams.get.hermesAgeCycles
     ))
     private val memoryResponse = Wire(Decoupled(new RFlit(axiParams)))
@@ -153,24 +151,19 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val waitNum = PopCount(RegEnable(reqTagMatchVec, icn.rx.req.get.fire))
     private val busyEntries = cms.map(_.io.info.valid)
     private val enqCtrl = PickOneLow(busyEntries)
-    private val hintCtrl = PickOneLow(busyEntries.zipWithIndex.map { case (busy, i) => busy || (i < hermesIdBase).B })
+    private val hintCtrl = enqCtrl
     private val duplicateCM = cms.map(cm =>
         cm.io.info.valid && compareTag(cm.io.info.bits.addr, req.Addr)).reduce(_ || _)
     prefetchData.io.duplicateKey := key(req)
     private val writeHazard = cms.map(cm => cm.io.info.valid && !cm.prefetch.pure &&
         cm.prefetch.key.Opcode =/= ReqOpcode.ReadNoSnp && compareTag(cm.io.info.bits.addr, req.Addr)).reduce(_ || _)
     private val busyCmCount = PopCount(busyEntries)
-    snCBusy := PriorityMux(Seq(
-        (busyCmCount * 2.U < node.outstanding.U) -> 0.U(3.W),
-        (busyCmCount * 4.U < (node.outstanding * 3).U) -> 1.U(3.W),
-        (busyCmCount * 10.U < (node.outstanding * 9).U) -> 2.U(3.W),
-        true.B -> 3.U(3.W)
-    ))
+    snCBusy := SnPrefetchPolicy.busyLevel(busyCmCount, node.outstanding)
     private val hintSupported = supportedLine(req) && req.Order === 0.U && req.TxnID === 0.U && !req.ExpCompAck
     private val hintFire = icn.rx.req.get.fire && isHermesReq
     private val hintDuplicate = duplicateCM || prefetchData.io.duplicate
-    private val hintAccept = hintFire && hintSupported && !hintDuplicate && !writeHazard &&
-        snCBusy < 2.U && hintCtrl.valid
+    private val hintAccept = hintFire &&
+        SnPrefetchPolicy.admit(snCBusy, hintCtrl.valid, hintSupported, hintDuplicate, writeHazard)
     icn.rx.req.get.ready := isHermesReq || enqCtrl.valid
     prefetchData.io.invalidate.valid := icn.rx.req.get.fire && isWriteReq
     prefetchData.io.invalidate.bits := req.Addr(raw - 1, 6)
@@ -182,9 +175,9 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val decisionIdx = OHToUInt(decisionOH)
     private val decisionKey = Mux1H(decisionOH, cms.map(_.prefetch.key))
     private val decisionPayload = Mux1H(decisionOH, cms.map(_.prefetch.give.bits))
-    private val mergeVec = VecInit((hermesIdBase until node.outstanding).map { i =>
+    private val mergeVec = VecInit((0 until node.outstanding).map { i =>
         // S1 precedes the current ingress write in the architectural dependency chain.
-        cms(i).prefetch.pure && prefetchData.io.reusable(i - hermesIdBase) &&
+        cms(i).prefetch.pure && prefetchData.io.reusable(i) &&
             sameKey(cms(i).prefetch.key, decisionKey)
     })
     private val mergeOH = PriorityEncoderOH(mergeVec.asUInt)
@@ -217,20 +210,15 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         cm.io.waitNum := waitNum
         cm.prefetch.completeHit := decisionOH(idx) && prefetchData.io.hit
         cm.prefetch.give.ready := decisionOH(idx) && canMerge
-        cm.prefetch.take.valid := (if (idx < hermesIdBase) false.B else canMerge && mergeOH(idx - hermesIdBase))
+        cm.prefetch.take.valid := canMerge && mergeOH(idx)
         cm.prefetch.take.bits := decisionPayload
-        cm.prefetch.release := (if (idx < hermesIdBase) false.B else prefetchData.io.finish(idx - hermesIdBase))
-        if (idx >= hermesIdBase) {
-            val i = idx - hermesIdBase
-            prefetchData.io.start(i).valid := hintAllocate
-            prefetchData.io.start(i).bits := key(req)
-            prefetchData.io.claim(i) := cm.prefetch.take.fire
-        }
+        cm.prefetch.release := prefetchData.io.finish(idx)
+        prefetchData.io.start(idx).valid := hintAllocate
+        prefetchData.io.start(idx).bits := key(req)
+        prefetchData.io.claim(idx) := cm.prefetch.take.fire
     }
-    private val enhancedRIndex = (axi.r.bits.id - hermesIdBase.U)(log2Ceil(hermesOutstanding).max(1) - 1, 0)
-    private val claimedR = if (hermesOutstanding == 1) prefetchData.io.claimed(0)
-        else prefetchData.io.claimed(enhancedRIndex)
-    private val speculativeR = isHermesId(axi.r.bits.id) && (pureCM(axi.r.bits.id) || claimedR)
+    private val claimedR = prefetchData.io.claimed(axi.r.bits.id)
+    private val speculativeR = pureCM(axi.r.bits.id) || claimedR
     prefetchData.io.memory.valid := axi.r.valid && speculativeR
     prefetchData.io.memory.bits := axi.r.bits
     memoryResponse.valid := axi.r.valid && !speculativeR
@@ -253,6 +241,9 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         "two return sources advanced the same CM")
     assert(PopCount(decisions) <= 1.U)
     assert(PopCount(mergeOH) <= 1.U)
+    when(hintFire && snCBusy >= 2.U) {
+        assert(!hintAccept, "Busy SN must consume and discard PrefetchTgt without allocating a CM")
+    }
 
     private val readDataPipe = Module(new SnReadReturnQueue(new SnChiReadResponse(node.outstanding)))
     private val ctrlVec = VecInit(cms.map(_.io.info.bits))
@@ -328,23 +319,22 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
 
     // The snapshot uses the state after this edge, matching accumulate's next-counter dump boundary.
     ZJPerf.snapshot("zj_ddr_hermes", prefetchData.io.live +& hintAccept - prefetchData.io.terminal)
-    private val arClaimed = if (hermesOutstanding == 1) prefetchData.io.claimed(0)
-        else prefetchData.io.claimed((axi.ar.bits.id - hermesIdBase.U)(log2Ceil(hermesOutstanding) - 1, 0))
-    private val specArFire = axi.ar.fire && isHermesId(axi.ar.bits.id) && (pureCM(axi.ar.bits.id) || arClaimed)
+    private val arClaimed = prefetchData.io.claimed(axi.ar.bits.id)
+    private val specArFire = axi.ar.fire && (pureCM(axi.ar.bits.id) || arClaimed)
     private val specLastR = axi.r.fire && speculativeR && axi.r.bits._last
-    private val queuedCount = PopCount((0 until hermesOutstanding).map(i =>
-        prefetchData.io.awaitingData(i) && !outstandingRead(hermesIdBase + i)))
-    private val ddrCount = PopCount((0 until hermesOutstanding).map(i =>
-        prefetchData.io.owned(i) && outstandingRead(hermesIdBase + i)))
+    private val queuedCount = PopCount((0 until prefetchOwners).map(i =>
+        prefetchData.io.awaitingData(i) && !outstandingRead(i)))
+    private val ddrCount = PopCount((0 until prefetchOwners).map(i =>
+        prefetchData.io.owned(i) && outstandingRead(i)))
     assert(prefetchData.io.live === queuedCount +& ddrCount +& prefetchData.io.completedCount)
     ZJPerf.snapshot("zj_ddr_hermes_queued", queuedCount +& hintAccept - specArFire)
     ZJPerf.snapshot("zj_ddr_hermes_ddr_inflight", ddrCount +& specArFire - specLastR)
     ZJPerf.snapshot("zj_ddr_hermes_complete", prefetchData.io.completedAfter)
     ZJPerf.snapshot("zj_ddr_hermes_bound", prefetchData.io.boundAfter)
     for ((name, count, cap) <- Seq(
-        ("complete", prefetchData.io.completedCount, hermesEntries + hermesOutstanding),
-        ("queued", queuedCount, hermesOutstanding),
-        ("ddr_inflight", ddrCount, hermesOutstanding),
+        ("complete", prefetchData.io.completedCount, hermesEntries + prefetchOwners),
+        ("queued", queuedCount, prefetchOwners),
+        ("ddr_inflight", ddrCount, prefetchOwners),
         ("bound", prefetchData.io.boundCount, node.outstanding)
     )) {
         ZJPerf.distribution(s"zj_ddr_hermes_${name}", count, true.B, Seq(HistogramRange(0, cap + 1, 1)))
