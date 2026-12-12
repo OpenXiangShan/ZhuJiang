@@ -55,6 +55,8 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     override val desiredName = s"Directory${dirType.toUpperCase}"
     val param                = new DirParam(dirType)
     val repl                 = ReplacementPolicy.fromString("plru", param.ways)
+    private val useDrrip = dirType == "llc"
+    private val replacementBits = if (useDrrip) 2 * param.ways else repl.nBits
 
     val io = IO(new Bundle {
         val config  = Input(new DJConfigIO())
@@ -104,7 +106,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
 
     val replArray = Module(
         new DualPortSramTemplate(
-            gen = UInt(repl.nBits.W),
+            gen = UInt(replacementBits.W),
             set = param.sets,
             way = 1,
             shouldReset = true,
@@ -175,7 +177,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         if (i > 0) { when(shiftReg.req.orR | io.read.fire | io.write.fire) { reqSftReg(i - 1) := sft } }
     }
 
-    val replMes_d2   = Wire(UInt(repl.nBits.W))
+    val replMes_d2   = Wire(UInt(replacementBits.W))
     val useWayVec_d2 = Wire(UInt(param.ways.W))
     dontTouch(useWayVec_d2)
 
@@ -197,7 +199,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
 
     val readHit_d3    = WireInit(false.B)
     val selWayOH_d3   = WireInit(0.U(param.ways.W))
-    val newReplMes_d3 = WireInit(0.U(repl.nBits.W))
+    val newReplMes_d3 = WireInit(0.U(replacementBits.W))
     val resp_d3       = Wire(chiselTypeOf(io.resp.bits))
 
     val pendingAllocValid_d3 = WireInit(false.B)
@@ -292,7 +294,11 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val pendingAllocSetMatch_d2 = pendingAllocValid_d3 && reqSet_d3 === reqSftReg(D2).Addr.set
     val pendingAllocWayOH_d2    = Mux(pendingAllocSetMatch_d2, selWayOH_d3, 0.U)
     useWayVec_d2 := registeredLockWayVec_d2 | registeredReservationWayVec_d2 | pendingAllocWayOH_d2
-    val replWay_d2     = repl.get_replace_way(replMes_d2)
+    val replWay_d2 = if (useDrrip) {
+        LlcDrripPolicy.victim(replMes_d2, ~useWayVec_d2, param.ways)
+    } else {
+        repl.get_replace_way(replMes_d2)
+    }
     val unuseWay_d2    = PriorityEncoder(~useWayVec_d2.asUInt)
     val selIsUsing_d2  = useWayVec_d2(replWay_d2)
     val hasUnuseWay_d2 = PopCount(useWayVec_d2) < param.ways.U
@@ -344,12 +350,36 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     resp_d3.hnTxnID := req_d3.hnIdx.getTxnID
     resp_d3.toRepl  := shiftReg.repl(D3)
 
-    newReplMes_d3 := repl.get_next_state(replMesReg_d3, OHToUInt(Mux(shiftReg.wriUpdRepl_d3, req_d3.wriWayOH, selWayOH_d3)))
+    if (!useDrrip) {
+        newReplMes_d3 := repl.get_next_state(replMesReg_d3,
+            OHToUInt(Mux(shiftReg.wriUpdRepl_d3, req_d3.wriWayOH, selWayOH_d3)))
+    }
 
     val read_d3     = shiftReg.read(D3) & !shiftReg.write(D3) & !shiftReg.repl(D3)
     val write_d3    = !shiftReg.read(D3) & shiftReg.write(D3) & !shiftReg.repl(D3)
     val readRepl_d3 = shiftReg.read(D3) & !shiftReg.write(D3) & shiftReg.repl(D3)
     val wriRepl_d3  = !shiftReg.read(D3) & shiftReg.write(D3) & shiftReg.repl(D3)
+
+    if (useDrrip) {
+        require(param.setBits >= 5, "DRRIP requires disjoint leader sets")
+        val psel = RegInit(512.U(10.W))
+        val srripLeader = reqSet_d3(4, 0) === 0.U
+        val brripLeader = reqSet_d3(4, 0) === 1.U
+        val readMiss = read_d3 && !hit_d3
+        when(readMiss && srripLeader && !psel.andR) {
+            psel := psel + 1.U
+        }.elsewhen(readMiss && brripLeader && psel.orR) {
+            psel := psel - 1.U
+        }
+        val useBrrip = brripLeader || (!srripLeader && psel(9))
+        val random = chisel3.util.random.LFSR(16, readRepl_d3)
+        val insertion = Mux(useBrrip && random(4, 0).orR, 3.U(2.W), 2.U(2.W))
+        val selected = Mux(shiftReg.wriUpdRepl_d3, OHToUInt(req_d3.wriWayOH), selWay_d3)
+        val invalidate = shiftReg.wriUpdRepl_d3 && !req_d3.metaVec.head.isValid
+        newReplMes_d3 := LlcDrripPolicy.update(replMesReg_d3, selected, ~useWayVecReg_d3,
+            readRepl_d3, readRepl_d3 && !hasInvalid_d3, insertion, invalidate, param.ways)
+    }
+
     if (dirType == "sf") {
         pendingAllocValid_d3 := read_d3 & !hit_d3 & hasInvalid_d3
     }
