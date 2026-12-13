@@ -57,6 +57,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val repl                 = ReplacementPolicy.fromString("plru", param.ways)
     private val useDrrip = dirType == "llc"
     private val replacementBits = if (useDrrip) 2 * param.ways else repl.nBits
+    val drripEnable = if (useDrrip) p(LlcDrripEnableKey)() else false.B
 
     val io = IO(new Bundle {
         val config  = Input(new DJConfigIO())
@@ -295,7 +296,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val pendingAllocWayOH_d2    = Mux(pendingAllocSetMatch_d2, selWayOH_d3, 0.U)
     useWayVec_d2 := registeredLockWayVec_d2 | registeredReservationWayVec_d2 | pendingAllocWayOH_d2
     val replWay_d2 = if (useDrrip) {
-        LlcDrripPolicy.victim(replMes_d2, ~useWayVec_d2, param.ways)
+        LlcDrripPolicy.selectVictim(replMes_d2, ~useWayVec_d2, param.ways, drripEnable)
     } else {
         repl.get_replace_way(replMes_d2)
     }
@@ -365,19 +366,19 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         val psel = RegInit(512.U(10.W))
         val srripLeader = reqSet_d3(4, 0) === 0.U
         val brripLeader = reqSet_d3(4, 0) === 1.U
-        val readMiss = read_d3 && !hit_d3
+        val readMiss = read_d3 && !hit_d3 && drripEnable
         when(readMiss && srripLeader && !psel.andR) {
             psel := psel + 1.U
         }.elsewhen(readMiss && brripLeader && psel.orR) {
             psel := psel - 1.U
         }
         val useBrrip = brripLeader || (!srripLeader && psel(9))
-        val random = chisel3.util.random.LFSR(16, readRepl_d3)
+        val random = chisel3.util.random.LFSR(16, readRepl_d3 && drripEnable)
         val insertion = Mux(useBrrip && random(4, 0).orR, 3.U(2.W), 2.U(2.W))
         val selected = Mux(shiftReg.wriUpdRepl_d3, OHToUInt(req_d3.wriWayOH), selWay_d3)
         val invalidate = shiftReg.wriUpdRepl_d3 && !req_d3.metaVec.head.isValid
-        newReplMes_d3 := LlcDrripPolicy.update(replMesReg_d3, selected, ~useWayVecReg_d3,
-            readRepl_d3, readRepl_d3 && !hasInvalid_d3, insertion, invalidate, param.ways)
+        newReplMes_d3 := LlcDrripPolicy.selectUpdate(replMesReg_d3, selected, ~useWayVecReg_d3,
+            readRepl_d3, readRepl_d3 && !hasInvalid_d3, insertion, invalidate, param.ways, drripEnable)
     }
 
     if (dirType == "sf") {
