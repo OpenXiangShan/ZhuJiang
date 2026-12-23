@@ -23,6 +23,7 @@ class CommitTask(implicit p: Parameters) extends DJBundle with HasPackChi with H
 }
 
 class CMTask(implicit p: Parameters) extends DJBundle with HasHnTxnID with HasPackChi with HasPackDataOp with HasDsIdx with HasQoS {
+    val exemptRead = Option.when(zjParams.enableBandwidth)(Bool())
     val fromRepl = Bool()
     val snpVec   = Vec(nrSfMetas, Bool())
     val cbResp   = UInt(ChiResp.width.W)

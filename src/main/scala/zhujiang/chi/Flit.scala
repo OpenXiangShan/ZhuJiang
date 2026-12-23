@@ -25,6 +25,7 @@ class Flit(implicit p: Parameters) extends Bundle {
 }
 
 class ReqFlit(dmt: Boolean = false)(implicit p: Parameters) extends Flit {
+    val exemptRead = Option.when(dmt && zjParams.enableBandwidth)(Bool())
     val RSVDC  = UInt(Y.W)
     val SecID1 = UInt(S.W)
     val MECID  = UInt(E.max(R).W)

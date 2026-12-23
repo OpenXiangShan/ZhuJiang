@@ -281,6 +281,7 @@ class CommitEntry(implicit p: Parameters) extends DJModule {
     cmTask.fromRepl := false.B
     cmTask.cbResp   := taskReg.dir.llc.metaVec.head.cbResp
     cmTask.doDMT    := taskReg.task.doDMT
+    cmTask.exemptRead.foreach(_ := !taskReg.chi.isRead || taskReg.chi.order.orR)
     cmTask.qos      := taskReg.qos
 
     io.cmTaskVec(CMID.SNP).valid  := valid & flagReg.intl.s.cmTask & !flagReg.intl.s.reqDB & taskReg.task.snoop
