@@ -101,6 +101,7 @@ class SnoopEntry(implicit p: Parameters) extends DJModule {
     io.txSnp.bits.SrcID       := Mux(snpNodeId.fromLAN, LAN.U, BBN.U)
     io.txSnp.bits.TgtID       := snpNodeId.nodeId
     io.txSnp.bits.QoS         := reg.task.qos
+    io.txSnp.bits.MPAM := reg.task.chi.mpam.getOrElse(0.U)
     HAssert.withEn(reg.task.chi.snpIs(SnpUniqueFwd), reg.isValid & reg.task.chi.isSnpFwd & PopCount(reg.task.snpVec.asUInt) > 1.U)
     HAssert.withEn(
         io.txSnp.bits.RetToSrc === false.B,
