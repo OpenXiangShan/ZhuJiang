@@ -208,6 +208,7 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
 
     when(llcRespHit) {
         next.repl.toLan := io.respDir.llc.bits.Addr.isToLAN(io.config.ci)
+        next.dir.llc.meta.ownerMPAM.foreach(_ := io.respDir.llc.bits.meta.ownerMPAM.get)
         next.ds.set(io.respDir.llc.bits.addr, io.respDir.llc.bits.way)
     }
 
@@ -252,6 +253,10 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
     io.cmTaskVec(CMID.WRI).bits.dataOp.repl           := true.B
 
     io.cmTaskVec.foreach(_.bits.qos := reg.qos)
+    if (zjParams.enableCBQRI) {
+        io.cmTaskVec(CMID.SNP).bits.chi.mpam.get := PriorityMux(reg.dir.sf.allVec, reg.dir.sf.metaVec.map(_.ownerMPAM.get))
+        io.cmTaskVec(CMID.WRI).bits.chi.mpam.get := reg.dir.llc.meta.ownerMPAM.get
+    }
 
     io.reqDB.valid        := reg.isReqDB
     io.reqDB.bits.hnTxnID := reg.repl.hnTxnID
@@ -377,6 +382,9 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
         next.wriLLC             := true.B
         next.dir.llc.hit        := false.B
         next.dir.llc.meta.state := Mux(cmRespDirty, ChiState.UD, ChiState.SC)
+        next.dir.llc.meta.ownerMPAM.foreach { owner =>
+            owner := Mux1H(io.cmResp.bits.snpDataSrcOH.get, reg.dir.sf.metaVec.map(_.ownerMPAM.get))
+        }
         HAssert(reg.isReplSF)
     }
 
