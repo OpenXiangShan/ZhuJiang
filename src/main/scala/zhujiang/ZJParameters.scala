@@ -214,8 +214,12 @@ case class ZJParameters(
     tfsParams: Option[TrafficSimParams] = None,
     djParamsOpt: Option[DJParam] = None,
     hasMbist: Boolean = false,
-    asyncParams: AsyncQueueParams = AsyncQueueParams(depth = 8, sync = 3, safe = true, narrow = false)
+    asyncParams: AsyncQueueParams = AsyncQueueParams(depth = 8, sync = 3, safe = true, narrow = false),
+    enableCapacity: Boolean = false,
+    enableBandwidth: Boolean = false
 ) {
+    val enableCBQRI = enableCapacity || enableBandwidth
+    require(!enableCBQRI || M == 11, "CBQRI requires 11-bit E.b MPAM")
     lazy val cachelineBytes     = 64
     lazy val requestAddrBits    = 48
     lazy val snoopAddrBits      = requestAddrBits - 3
