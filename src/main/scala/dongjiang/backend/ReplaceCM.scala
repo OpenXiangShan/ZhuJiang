@@ -83,6 +83,7 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
 
     val io = IO(new Bundle {
         val config = new DJConfigIO()
+        val unlock = Option.when(zjParams.enableCapacity)(Flipped(Valid(new PackHnIdx)))
 
         val alloc = Flipped(Decoupled(new ReplTask))
         val resp  = Decoupled(new HnTxnID)
@@ -151,7 +152,16 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
 
     val posRespHit = reg.isWaitPoS & io.posRespVec2(reg.dirBank)(reg.posSet).valid
 
-    when(reg.isCopyID) {
+    val originalLocked = io.unlock.map { unlock =>
+        val locked = RegInit(false.B)
+        when(io.alloc.fire) {
+            locked := io.alloc.bits.isReplSF && io.alloc.bits.dir.llc.hit
+        }.elsewhen(unlock.valid && unlock.bits.hnIdx.asUInt === reg.getHnIdx.asUInt) {
+            locked := false.B
+        }
+        locked
+    }.getOrElse(false.B)
+    when(reg.isCopyID && !originalLocked) {
         next.hnTxnID := reg.repl.hnTxnID
 
     }.elsewhen(posRespHit) {
@@ -341,7 +351,7 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
         }
 
         is(COPYID) {
-            when(true.B) { next.state := REQPOS }
+            when(!originalLocked) { next.state := REQPOS }
         }
 
         is(SAVEDATA) {
@@ -425,6 +435,7 @@ class ReplaceCM(implicit p: Parameters) extends DJModule {
 
     val io = IO(new Bundle {
         val config = new DJConfigIO()
+        val unlock = Option.when(zjParams.enableCapacity)(Flipped(Valid(new PackHnIdx)))
 
         val task = Flipped(Decoupled(new ReplTask))
         val resp = Valid(new HnTxnID)
@@ -509,6 +520,7 @@ class ReplaceCM(implicit p: Parameters) extends DJModule {
 
     entries.foreach { e =>
         e.io.config      := io.config
+        e.io.unlock.foreach(_ := io.unlock.get)
         e.io.cmResp      := io.cmResp
         e.io.respDir     := io.respDir
         e.io.dataResp    := io.dataResp
