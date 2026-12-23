@@ -216,6 +216,10 @@ class CommitEntry(implicit p: Parameters) extends DJModule {
     io.replTask.bits.dir.sf.metaVec.map(_.state).zipWithIndex.foreach { case (s, i) =>
         val metaIdOH = taskReg.chi.metaIdOH
         val srcVec   = VecInit(metaIdOH.asBools)
+        io.replTask.bits.dir.sf.metaVec(i).ownerMPAM.foreach { owner =>
+            val old = taskReg.dir.sf.metaVec(i)
+            owner := Mux(!s, 0.U, Mux(taskReg.dir.sf.hit && old.isValid, old.ownerMPAM.get, taskReg.chi.mpam.get))
+        }
         val snpVec   = taskReg.dir.getSnpVec(taskReg.task.snpTgt, metaIdOH)
         s := PriorityMux(
             Seq(
@@ -230,6 +234,24 @@ class CommitEntry(implicit p: Parameters) extends DJModule {
     io.replTask.bits.dir.llc.hit                := taskReg.dir.llc.hit
     io.replTask.bits.dir.llc.wayOH              := taskReg.dir.llc.wayOH
     io.replTask.bits.dir.llc.metaVec.head.state := taskReg.cmt.llcState
+    cmTask.chi := taskReg.chi
+    if (zjParams.enableCBQRI) {
+        val dataOwner = Reg(UInt(11.W))
+        val sourceOH = io.cmResp.bits.snpDataSrcOH.get
+        when(io.alloc.fire && io.alloc.bits.hnTxnID === io.hnTxnID) {
+            dataOwner := io.alloc.bits.chi.mpam.get
+        }.elsewhen(cmRespHit && sourceOH.orR) {
+            dataOwner := Mux1H(sourceOH, taskReg.dir.sf.metaVec.map(_.ownerMPAM.get))
+        }
+
+        val llc = taskReg.dir.llc
+        val updated = io.replTask.bits.dir.llc.meta
+        updated.ownerMPAM.get := Mux(llc.hit, llc.meta.ownerMPAM.get, dataOwner)
+        when(taskReg.task.write) {
+            val flush = llc.hit && llc.meta.isDirty && taskReg.task.dataOp.read && !taskReg.task.dataOp.merge
+            cmTask.chi.mpam.get := Mux(flush, llc.meta.ownerMPAM.get, dataOwner)
+        }
+    }
 
     ZJPerf.whenEnabled {
         val sfSrcHit = taskReg.dir.sf.srcHit(taskReg.chi.metaIdOH)
@@ -245,7 +267,6 @@ class CommitEntry(implicit p: Parameters) extends DJModule {
         sfWritePerf.allocCommit   := sfSrcWriteCommit && !taskReg.dir.sf.hit
     }
 
-    cmTask.chi            := taskReg.chi
     cmTask.chi.channel    := Mux(taskReg.task.snoop, ChiChannel.SNP, ChiChannel.REQ)
     cmTask.chi.dataVec    := Mux(taskReg.task.snoop | taskReg.task.fullSize, DataVec.Full, taskReg.chi.dataVec)
     cmTask.chi.opcode     := taskReg.task.opcode
