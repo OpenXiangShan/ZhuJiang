@@ -93,6 +93,7 @@ class Backend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule {
     io.cleanPoS.bits        := cleanPoS.bits
     io.unlock.valid         := cleanPoS.fire
     io.unlock.bits.hnIdx    := cleanPoS.bits.hnIdx
+    replCM.io.unlock.foreach(_ := io.unlock)
     io.cleanDB.valid        := cleanPoS.valid
     io.cleanDB.bits.hnTxnID := cleanPoS.bits.hnIdx.getTxnID
     io.cleanDB.bits.dataVec := DataVec.Full

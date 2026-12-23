@@ -55,6 +55,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     override val desiredName = s"Directory${dirType.toUpperCase}"
     val param                = new DirParam(dirType)
     val repl                 = ReplacementPolicy.fromString("plru", param.ways)
+    private val partitioned = dirType == "llc" && zjParams.enableCapacity
 
     val io = IO(new Bundle {
         val config  = Input(new DJConfigIO())
@@ -63,6 +64,8 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         val write   = Flipped(Decoupled(new DirEntry(dirType) with HasPackHnIdx with HasDirectAlloc))
         val resp    = Valid(new DirEntry(dirType) with HasHnTxnID { val toRepl = Bool() })
         val unlock  = Flipped(Valid(new PackHnIdx))
+        val wayMasks = Option.when(partitioned)(Input(Vec(16, UInt(param.ways.W))))
+        val events = Option.when(partitioned)(Output(new CapacityEvents))
     })
 
     require(readDirLatency == 4)
@@ -70,7 +73,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
 
     val metaArray = Module(
         new SinglePortSramTemplate(
-            gen = Vec(param.nrMetas, new ChiState(dirType)),
+            gen = Vec(param.nrMetas, new ChiState(dirType, zjParams.enableCBQRI)),
             set = param.sets,
             way = param.ways,
             shouldReset = true,
@@ -160,7 +163,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
             readDirLatency,
             new DJBundle with HasAddr with HasPackHnIdx {
                 override def addrType: String = dirType
-                val metaVec  = Vec(param.nrMetas, new ChiState(dirType))
+                val metaVec  = Vec(param.nrMetas, new ChiState(dirType, zjParams.enableCBQRI))
                 val wriWayOH = UInt(param.ways.W)
             }
         )
@@ -240,6 +243,24 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     metaArray.io.req.bits.write    := writeHit_d0 | writeDirectAlloc_d0 | repl_d0
     metaArray.io.req.bits.mask.get := wriMask_d0
     metaArray.io.req.bits.data.foreach(_ := wriMetaVec_d0)
+    if (dirType == "llc" && zjParams.enableCBQRI) {
+        when(wriMetaVec_d0.head.isInvalid) {
+            metaArray.io.req.bits.data.foreach(_.head.ownerMPAM.get := 0.U)
+        }
+    }
+    io.events.foreach { events =>
+        val write = metaArray.io.req.fire && metaArray.io.req.bits.write
+        val incoming = wriMetaVec_d0.head
+        val victim = respReg_d4.meta
+        events := 0.U.asTypeOf(events)
+        events.insert.valid := write && repl_d0 && incoming.isValid
+        events.insert.bits := incoming.ownerMcid
+        events.eviction := write && repl_d0 && victim.isValid
+        events.remove.valid := events.eviction || (write && writeHit_d0 && incoming.isInvalid)
+        events.remove.bits := Mux(repl_d0, victim.ownerMcid, incoming.ownerMcid)
+        HAssert.withEn(PopCount(wriMask_d0) === 1.U && !writeDirectAlloc_d0, write)
+        HAssert.withEn(incoming.isValid && respReg_d4.wayOH === wriMask_d0, repl_d0)
+    }
     HardwareAssertion.withEn(metaArray.io.req.ready, metaArray.io.req.valid)
     HardwareAssertion.withEn(metaArray.io.req.bits.mask.get =/= 0.U, metaArray.io.req.valid & metaArray.io.req.bits.write)
 
@@ -292,7 +313,14 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val pendingAllocSetMatch_d2 = pendingAllocValid_d3 && reqSet_d3 === reqSftReg(D2).Addr.set
     val pendingAllocWayOH_d2    = Mux(pendingAllocSetMatch_d2, selWayOH_d3, 0.U)
     useWayVec_d2 := registeredLockWayVec_d2 | registeredReservationWayVec_d2 | pendingAllocWayOH_d2
-    val replWay_d2     = repl.get_replace_way(replMes_d2)
+    val candidates_d2 = io.wayMasks.map { masks =>
+        val allowed = masks(reqSftReg(D2).metaVec.head.ownerRcid)
+        val selecting = shiftReg.read(D2) && shiftReg.repl(D2)
+        val candidates = Mux(selecting, allowed, Fill(param.ways, true.B)) & ~useWayVec_d2
+        HAssert.withEn(candidates.orR, selecting)
+        candidates
+    }
+    val replWay_d2 = candidates_d2.map(CapacityPLRU(replMes_d2, _)).getOrElse(repl.get_replace_way(replMes_d2))
     val unuseWay_d2    = PriorityEncoder(~useWayVec_d2.asUInt)
     val selIsUsing_d2  = useWayVec_d2(replWay_d2)
     val hasUnuseWay_d2 = PopCount(useWayVec_d2) < param.ways.U
@@ -306,7 +334,8 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val useWayVecReg_d3 = RegEnable(useWayVec_d2, shiftReg.req(D2))
     tagHitVec_d3  := addrVec_d3.map(_.Addr.tag === reqTag_d3)
     metaValVec_d3 := metaResp_d3.map(meta => Cat(meta.map(_.isValid)).orR)
-    invalidVec_d3 := metaValVec_d3.zip(useWayVecReg_d3.asBools).map { case (m, u) => !m & !u }
+    val candidates_d3 = candidates_d2.map(RegEnable(_, shiftReg.req(D2))).getOrElse(~useWayVecReg_d3)
+    invalidVec_d3 := (~metaValVec_d3.asUInt & candidates_d3).asBools
     val hasInvalid_d3 = invalidVec_d3.reduce(_ | _)
     val hitVec_d3     = tagHitVec_d3.zip(metaValVec_d3).map { case (a, b) => a & b }
     val hit_d3        = hitVec_d3.reduce(_ | _)
@@ -319,7 +348,9 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val replWayReg_d3    = RegEnable(replWay_d2, shiftReg.req(D2))
     val hitWay_d3        = PriorityEncoder(hitVec_d3)
     val invWay_d3        = PriorityEncoder(invalidVec_d3)
-    val selWay_d3 = PriorityMux(
+    val selWay_d3 = if (partitioned) {
+        Mux(hit_d3, hitWay_d3, Mux(hasInvalid_d3, invWay_d3, replWayReg_d3))
+    } else PriorityMux(
         Seq(
             hit_d3           -> hitWay_d3,
             hasInvalid_d3    -> invWay_d3,
@@ -337,6 +368,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     HardwareAssertion.withEn(RegNext(hasUnuseWay_d2), !hit_d3 & shiftReg.read(D3))
 
     selWayOH_d3     := UIntToOH(selWay_d3)
+    if (partitioned) HAssert.withEn((selWayOH_d3 & candidates_d3).orR, shiftReg.updTagMeta_d3)
     resp_d3.addr    := addrVec_d3(selWay_d3).addr
     resp_d3.wayOH   := selWayOH_d3
     resp_d3.hit     := hit_d3

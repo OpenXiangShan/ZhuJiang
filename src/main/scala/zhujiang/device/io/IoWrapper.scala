@@ -68,6 +68,11 @@ class IoWrapper(nodes: Seq[Node])(implicit p: Parameters) extends ZJModule {
         bridge
     }
     memDevSeq.foreach(d => d.suggestName(d.icn.node.deviceName))
+    val bandwidth = memDevSeq.flatMap(_.bandwidth).zipWithIndex.map { case (port, index) =>
+        val external = IO(chiselTypeOf(port)).suggestName(s"bandwidth_$index")
+        external <> port
+        external
+    }
     val (memAxiPorts, memAxiBufs) = memDevSeq.zipWithIndex
         .map({ case (dev, idx) =>
             val attrStr = attrStrGen(dev.icn.node.axiDevParams.get, memDevSeq.size, idx)

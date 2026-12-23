@@ -37,6 +37,8 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
             val ack = Output(UInt(nrBank.W))
         }
         val working = Output(Bool())
+        val capacity = Option.when(zjParams.enableCapacity)(new CapacityIO(djparam))
+        val eventToggle = Option.when(zjParams.enableCapacity)(Output(Bool()))
 
         val config = new DJConfigIO()
 
@@ -155,6 +157,43 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
     directory.io.readVec.zip(frontends.map(_.io.readDir)).foreach { case (a, b) => a <> b }
     directory.io.write  <> backend.io.writeDir
     directory.io.unlock := backend.io.unlock
+
+    io.capacity.foreach { capacity =>
+        val allWays = ((BigInt(1) << djparam.llcWays) - 1).U(djparam.llcWays.W)
+        val masks = RegInit(VecInit(Seq.fill(16)(allWays)))
+        val admission = Wire(new CapacityAdmission(djparam.llcWays))
+        admission.drain := masks.asUInt =/= capacity.wayMasks.asUInt
+        admission.limit := VecInit(masks.map(mask => PopCount(mask))).reduceTree((left, right) => Mux(left < right, left, right))
+        when(admission.drain && !frontends.map(_.io.alrUsePoS.orR).reduce(_ || _)) {
+            masks := capacity.wayMasks
+        }
+        assert(admission.limit.orR)
+        directory.io.wayMasks.get := masks
+        val events = WireInit(directory.io.events.get)
+        frontends.zip(events).foreach { case (frontend, event) =>
+            frontend.io.admission.get := admission
+            val task = frontend.io.cmtTask
+            val chi = task.bits.chi
+            event.access.valid := task.valid && frontend.io.respDir.valid &&
+                chi.reqIs(ReqOpcode.ReadNotSharedDirty, ReqOpcode.ReadUnique)
+            event.access.bits := chi.mcid
+            event.miss := event.access.valid && !task.bits.dir.llc.hit
+        }
+        val publish = events.map(_.active).reduce(_ || _)
+        val toggle = RegInit(false.B)
+        when(publish) { toggle := !toggle }
+        io.eventToggle.get := toggle
+        capacity.events := RegEnable(events, 0.U.asTypeOf(events), publish)
+        val resident = RegInit(0.U.asTypeOf(capacity.occupancy))
+        resident.zipWithIndex.foreach { case (count, mcid) =>
+            val added = PopCount(events.map(event => event.insert.valid && event.insert.bits === mcid.U))
+            val lost = PopCount(events.map(event => event.remove.valid && event.remove.bits === mcid.U))
+            val next = (count +& added) - lost
+            assert(count >= lost && next <= (djparam.llcSets * djparam.llcWays).U)
+            count := next
+        }
+        capacity.occupancy := resident
+    }
 
     backend.io.respDir  := directory.io.wResp
     backend.io.fastResp <> fastRRArb(frontends.map(_.io.fastResp))

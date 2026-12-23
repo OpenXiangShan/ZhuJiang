@@ -101,6 +101,7 @@ class SnoopEntry(implicit p: Parameters) extends DJModule {
     io.txSnp.bits.SrcID       := Mux(snpNodeId.fromLAN, LAN.U, BBN.U)
     io.txSnp.bits.TgtID       := snpNodeId.nodeId
     io.txSnp.bits.QoS         := reg.task.qos
+    io.txSnp.bits.MPAM := reg.task.chi.mpam.getOrElse(0.U)
     HAssert.withEn(reg.task.chi.snpIs(SnpUniqueFwd), reg.isValid & reg.task.chi.isSnpFwd & PopCount(reg.task.snpVec.asUInt) > 1.U)
     HAssert.withEn(
         io.txSnp.bits.RetToSrc === false.B,
@@ -115,6 +116,12 @@ class SnoopEntry(implicit p: Parameters) extends DJModule {
     io.resp.bits.toRepl   := reg.task.fromRepl
     io.resp.bits.qos      := reg.task.qos
     io.resp.bits.respErr  := reg.respErr
+    io.resp.bits.snpDataSrcOH.foreach { source =>
+        val sourceReg = RegInit(0.U(nrSfMetas.W))
+        when(io.alloc.fire) { sourceReg := 0.U }
+            .elsewhen(datHit) { sourceReg := datNodeId.metaIdOH }
+        source := sourceReg
+    }
 
     val rspIsFwd = io.rxRsp.bits.Opcode === SnpRespFwded & rspHit
     val datIsFwd = io.rxDat.bits.Opcode === SnpRespDataFwded & datHit
