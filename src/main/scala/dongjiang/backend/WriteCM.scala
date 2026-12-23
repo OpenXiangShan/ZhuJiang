@@ -114,6 +114,7 @@ class WriteEntry(implicit p: Parameters) extends DJModule {
     io.resp.valid                 := reg.isRespCmt
 
     io.resp.bits                := DontCare
+    io.resp.bits.snpDataSrcOH.foreach(_ := 0.U)
     io.resp.bits.hnTxnID        := reg.task.hnTxnID
     io.resp.bits.toRepl         := reg.task.fromRepl
     io.resp.bits.taskInst.valid := true.B

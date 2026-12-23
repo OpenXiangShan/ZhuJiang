@@ -35,6 +35,7 @@ trait HasPackCMTask { this: DJBundle =>
 
 class CMResp(implicit p: Parameters) extends DJBundle with HasHnTxnID with HasPackTaskInst with HasQoS with HasRespErr {
     val toRepl = Bool()
+    val snpDataSrcOH = Option.when(zjParams.enableCBQRI)(UInt(nrSfMetas.W))
 }
 
 class ReplTask(implicit p: Parameters) extends DJBundle with HasHnTxnID with HasPackDirMsg with HasQoS {

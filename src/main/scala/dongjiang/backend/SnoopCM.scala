@@ -116,6 +116,12 @@ class SnoopEntry(implicit p: Parameters) extends DJModule {
     io.resp.bits.toRepl   := reg.task.fromRepl
     io.resp.bits.qos      := reg.task.qos
     io.resp.bits.respErr  := reg.respErr
+    io.resp.bits.snpDataSrcOH.foreach { source =>
+        val sourceReg = RegInit(0.U(nrSfMetas.W))
+        when(io.alloc.fire) { sourceReg := 0.U }
+            .elsewhen(datHit) { sourceReg := datNodeId.metaIdOH }
+        source := sourceReg
+    }
 
     val rspIsFwd = io.rxRsp.bits.Opcode === SnpRespFwded & rspHit
     val datIsFwd = io.rxDat.bits.Opcode === SnpRespDataFwded & datHit

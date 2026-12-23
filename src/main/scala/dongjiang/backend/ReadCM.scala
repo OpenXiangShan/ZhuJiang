@@ -109,6 +109,7 @@ class ReadEntry(implicit p: Parameters) extends DJModule {
 
     io.resp.bits.hnTxnID := reg.task.hnTxnID
     io.resp.bits.toRepl  := false.B
+    io.resp.bits.snpDataSrcOH.foreach(_ := 0.U)
     io.resp.bits.qos     := reg.task.qos
     when(!reg.task.doDMT) {
         io.resp.bits.taskInst          := 0.U.asTypeOf(new TaskInst)
