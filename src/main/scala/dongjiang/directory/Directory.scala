@@ -16,6 +16,7 @@ class Directory(isTop: Boolean = false)(implicit p: Parameters) extends DJModule
 
     val io = IO(new Bundle {
         val config = Input(new DJConfigIO())
+        val events = Option.when(zjParams.enableCapacity)(Output(Vec(djparam.nrDirBank, new CapacityEvents)))
 
         val readVec = Vec(djparam.nrDirBank, Flipped(Decoupled(new Addr with HasPackHnIdx)))
 
@@ -39,6 +40,7 @@ class Directory(isTop: Boolean = false)(implicit p: Parameters) extends DJModule
 
     llcs.zip(sfs).zipWithIndex.foreach { case ((llc, sf), i) =>
         llc.io.config  := io.config
+        io.events.foreach(_(i) := llc.io.events.get)
         sf.io.config   := io.config
         llc.io.dirBank := i.U
         sf.io.dirBank  := i.U

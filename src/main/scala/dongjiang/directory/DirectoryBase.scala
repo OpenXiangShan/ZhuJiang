@@ -55,6 +55,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     override val desiredName = s"Directory${dirType.toUpperCase}"
     val param                = new DirParam(dirType)
     val repl                 = ReplacementPolicy.fromString("plru", param.ways)
+    private val partitioned = dirType == "llc" && zjParams.enableCapacity
 
     val io = IO(new Bundle {
         val config  = Input(new DJConfigIO())
@@ -63,6 +64,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         val write   = Flipped(Decoupled(new DirEntry(dirType) with HasPackHnIdx with HasDirectAlloc))
         val resp    = Valid(new DirEntry(dirType) with HasHnTxnID { val toRepl = Bool() })
         val unlock  = Flipped(Valid(new PackHnIdx))
+        val events = Option.when(partitioned)(Output(new CapacityEvents))
     })
 
     require(readDirLatency == 4)
@@ -244,6 +246,19 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         when(wriMetaVec_d0.head.isInvalid) {
             metaArray.io.req.bits.data.foreach(_.head.ownerMPAM.get := 0.U)
         }
+    }
+    io.events.foreach { events =>
+        val write = metaArray.io.req.fire && metaArray.io.req.bits.write
+        val incoming = wriMetaVec_d0.head
+        val victim = respReg_d4.meta
+        events := 0.U.asTypeOf(events)
+        events.insert.valid := write && repl_d0 && incoming.isValid
+        events.insert.bits := incoming.ownerMcid
+        events.eviction := write && repl_d0 && victim.isValid
+        events.remove.valid := events.eviction || (write && writeHit_d0 && incoming.isInvalid)
+        events.remove.bits := Mux(repl_d0, victim.ownerMcid, incoming.ownerMcid)
+        HAssert.withEn(PopCount(wriMask_d0) === 1.U && !writeDirectAlloc_d0, write)
+        HAssert.withEn(incoming.isValid && respReg_d4.wayOH === wriMask_d0, repl_d0)
     }
     HardwareAssertion.withEn(metaArray.io.req.ready, metaArray.io.req.valid)
     HardwareAssertion.withEn(metaArray.io.req.bits.mask.get =/= 0.U, metaArray.io.req.valid & metaArray.io.req.bits.write)
