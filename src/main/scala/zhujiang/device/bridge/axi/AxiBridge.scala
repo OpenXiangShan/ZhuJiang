@@ -42,6 +42,7 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val awArb = Module(new ConditionVipArbiter(new AXFlit(axiParams), node.outstanding, axSelFunc))
     axi.aw <> awArb.io.out
 
+    val bandwidth = Option.when(zjParams.enableBandwidth)(IO(new zhujiang.MemoryPort(bew)))
     private val arArb = Module(new ConditionVipArbiter(new AXFlit(axiParams), node.outstanding, axSelFunc))
     axi.ar <> arArb.io.out
 
@@ -119,6 +120,34 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val readDataPipe = Module(new Queue(gen = new DataFlit, entries = 1, pipe = true))
     private val ctrlVec      = VecInit(cms.map(_.io.info.bits))
     private val ctrlSel      = ctrlVec(axi.r.bits.id(log2Ceil(node.outstanding) - 1, 0))
+
+    bandwidth.foreach { port =>
+        val events = port.events
+        val writeInfo = ctrlVec(awArb.io.chosen)
+        events.writeReq.valid := axi.aw.fire
+        events.writeReq.bits.txnID := writeInfo.txnId
+        events.writeReq.bits.ssqosid := writeInfo.ssqosid.get
+        val origins = Module(new Queue(new zhujiang.MemoryOrigin, node.outstanding))
+        origins.io.enq.valid := events.writeReq.valid
+        origins.io.enq.bits := events.writeReq.bits
+        origins.io.deq.ready := axi.w.fire && axi.w.bits._last
+        events.write.valid := axi.w.fire && origins.io.deq.valid
+        events.write.bits.txnID := origins.io.deq.bits.txnID
+        events.write.bits.ssqosid := origins.io.deq.bits.ssqosid
+        events.write.bits.bytes := PopCount(axi.w.bits.strb)
+        events.write.bits.exempt := true.B
+
+        val readHit = VecInit(cms.map(_.io.info.valid))(axi.r.bits.id(log2Ceil(node.outstanding) - 1, 0)) &&
+            axi.r.bits.id < node.outstanding.U
+        events.read.valid := axi.r.fire && readHit
+        events.read.bits.txnID := ctrlSel.txnId
+        events.read.bits.ssqosid := ctrlSel.ssqosid.get
+        events.read.bits.bytes := Mux(ctrlSel.size >= log2Ceil(bew).U, bew.U, 1.U << ctrlSel.size)
+        events.read.bits.exempt := ctrlSel.exempt.get
+        events.error := (axi.aw.fire && !origins.io.enq.ready) || (axi.w.fire && !origins.io.deq.valid) ||
+            (axi.r.fire && !readHit)
+        assert(!events.error)
+    }
 
     readDataPipe.io.enq.valid := axi.r.valid
     axi.r.ready               := readDataPipe.io.enq.ready
