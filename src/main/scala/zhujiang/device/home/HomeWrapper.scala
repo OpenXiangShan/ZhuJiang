@@ -34,6 +34,7 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
         val bank    = Input(UInt(nodes.head.bankBits.W))
         val dfx     = new ZJDftWires
         val ramctl  = Input(new SramCtrlBundle)
+        val capacity = Option.when(zjParams.enableCapacity)(new dongjiang.CapacityIO(zjParams.djParams))
     })
     @public val reset = IO(Input(AsyncReset()))
     @public val clock = IO(Input(Clock()))
@@ -70,6 +71,14 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
     hnx.io.config.ci            := io.ci
     hnx.io.config.bankId        := io.bank
     hnx.clock                   := cg.io.ock
+    io.capacity.foreach { capacity =>
+        val source = hnx.io.capacity.get
+        source.wayMasks := capacity.wayMasks
+        capacity.occupancy := source.occupancy
+        val toggle = hnx.io.eventToggle.get
+        val fresh = toggle =/= RegNext(toggle, false.B)
+        capacity.events := Mux(fresh, source.events, 0.U.asTypeOf(source.events))
+    }
     hnx.io.flushCache.req.valid := false.B
     hnx.io.flushCache.req.bits  := DontCare
     hnx.io.config.closeLLC      := false.B
