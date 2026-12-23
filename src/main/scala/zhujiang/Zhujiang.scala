@@ -136,6 +136,13 @@ class Zhujiang(implicit p: Parameters) extends ZJModule with NocIOHelper {
         iow
     }
     ioWrps.foreach(iow => iow.suggestName(s"iowrp_${iow.icnSeq.head.node.axiDevParams.get.wrapper.toLowerCase}"))
+    val bandwidth = Option.when(zjParams.enableBandwidth) {
+        val ports = ioWrps.flatMap(_.bandwidth)
+        require(ports.nonEmpty)
+        val external = IO(Vec(ports.size, new MemoryPort(bew)))
+        external.zip(ports).foreach { case (outer, inner) => outer <> inner }
+        external
+    }
 
     private val ccnIcnSeq    = ring.icnCcs.get
     private val ccnSocketSeq = ccnIcnSeq.map(icn => placeSocket(icn, Some(icn.node.domainId)))
