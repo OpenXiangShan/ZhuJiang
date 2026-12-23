@@ -24,3 +24,18 @@ class CapacityAdmission(ways: Int) extends Bundle {
     val drain = Bool()
     val limit = UInt(log2Ceil(ways + 1).W)
 }
+
+object CapacityPLRU {
+    def apply(state: UInt, available: UInt): UInt = {
+        val ways = available.getWidth
+        require(isPow2(ways) && ways >= 2 && state.getWidth == ways - 1)
+        val half = ways / 2
+        val low = available(half - 1, 0)
+        val high = available(ways - 1, half)
+        val selectHigh = high.orR && (!low.orR || state(ways - 2))
+        if (half == 1) selectHigh.asUInt
+        else Cat(selectHigh, Mux(selectHigh,
+            apply(state(ways - 3, half - 1), high),
+            apply(state(half - 2, 0), low)))
+    }
+}

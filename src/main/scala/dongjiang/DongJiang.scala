@@ -168,6 +168,7 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
             masks := capacity.wayMasks
         }
         assert(admission.limit.orR)
+        directory.io.wayMasks.get := masks
         val events = WireInit(directory.io.events.get)
         frontends.zip(events).foreach { case (frontend, event) =>
             frontend.io.admission.get := admission
