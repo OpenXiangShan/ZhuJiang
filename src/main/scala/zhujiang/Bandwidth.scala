@@ -22,4 +22,11 @@ class MemoryEvents(beatBytes: Int) extends Bundle {
 
 class MemoryPort(beatBytes: Int) extends Bundle {
     val events = Output(new MemoryEvents(beatBytes))
+    val reads  = Output(UInt(16.W))
+    val urgent = Output(Bool())
+    val grant  = Flipped(Valid(new Bundle {
+        val urgent = Bool()
+        val rcid   = UInt(4.W)
+    }))
+    val issued = Output(Bool())
 }
