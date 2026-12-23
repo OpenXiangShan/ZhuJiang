@@ -19,3 +19,8 @@ class CapacityIO(params: DJParam, homes: Int = 1) extends Bundle {
     val events = Output(Vec(homes * params.nrDirBank, new CapacityEvents))
     val occupancy = Output(Vec(64, UInt(log2Ceil(homes * params.llcSets * params.llcWays + 1).W)))
 }
+
+class CapacityAdmission(ways: Int) extends Bundle {
+    val drain = Bool()
+    val limit = UInt(log2Ceil(ways + 1).W)
+}

@@ -159,8 +159,18 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
     directory.io.unlock := backend.io.unlock
 
     io.capacity.foreach { capacity =>
+        val allWays = ((BigInt(1) << djparam.llcWays) - 1).U(djparam.llcWays.W)
+        val masks = RegInit(VecInit(Seq.fill(16)(allWays)))
+        val admission = Wire(new CapacityAdmission(djparam.llcWays))
+        admission.drain := masks.asUInt =/= capacity.wayMasks.asUInt
+        admission.limit := VecInit(masks.map(mask => PopCount(mask))).reduceTree((left, right) => Mux(left < right, left, right))
+        when(admission.drain && !frontends.map(_.io.alrUsePoS.orR).reduce(_ || _)) {
+            masks := capacity.wayMasks
+        }
+        assert(admission.limit.orR)
         val events = WireInit(directory.io.events.get)
         frontends.zip(events).foreach { case (frontend, event) =>
+            frontend.io.admission.get := admission
             val task = frontend.io.cmtTask
             val chi = task.bits.chi
             event.access.valid := task.valid && frontend.io.respDir.valid &&
