@@ -70,7 +70,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
 
     val metaArray = Module(
         new SinglePortSramTemplate(
-            gen = Vec(param.nrMetas, new ChiState(dirType)),
+            gen = Vec(param.nrMetas, new ChiState(dirType, zjParams.enableCBQRI)),
             set = param.sets,
             way = param.ways,
             shouldReset = true,
@@ -160,7 +160,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
             readDirLatency,
             new DJBundle with HasAddr with HasPackHnIdx {
                 override def addrType: String = dirType
-                val metaVec  = Vec(param.nrMetas, new ChiState(dirType))
+                val metaVec  = Vec(param.nrMetas, new ChiState(dirType, zjParams.enableCBQRI))
                 val wriWayOH = UInt(param.ways.W)
             }
         )
@@ -240,6 +240,11 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     metaArray.io.req.bits.write    := writeHit_d0 | writeDirectAlloc_d0 | repl_d0
     metaArray.io.req.bits.mask.get := wriMask_d0
     metaArray.io.req.bits.data.foreach(_ := wriMetaVec_d0)
+    if (dirType == "llc" && zjParams.enableCBQRI) {
+        when(wriMetaVec_d0.head.isInvalid) {
+            metaArray.io.req.bits.data.foreach(_.head.ownerMPAM.get := 0.U)
+        }
+    }
     HardwareAssertion.withEn(metaArray.io.req.ready, metaArray.io.req.valid)
     HardwareAssertion.withEn(metaArray.io.req.bits.mask.get =/= 0.U, metaArray.io.req.valid & metaArray.io.req.bits.write)
 
