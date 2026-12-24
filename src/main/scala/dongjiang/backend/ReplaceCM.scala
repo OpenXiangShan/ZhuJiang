@@ -101,6 +101,7 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
         })
         val writeDirDone = Flipped(Valid(new HnTxnID))
 
+        val victimRetry = Vec(djparam.nrDirBank, Vec(2, Flipped(Valid(new HnTxnID))))
         val respDir = new DJBundle {
             val llc = Flipped(Valid(new DirEntry("llc") with HasHnTxnID))
             val sf  = Flipped(Valid(new DirEntry("sf") with HasHnTxnID))
@@ -187,6 +188,8 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
     HAssert.withEn(io.writeDir.bits.sf.bits.metaIsVal, io.writeDir.valid & io.writeDir.bits.sf.valid & !io.writeDir.bits.sf.bits.hit)
     HAssert.withEn(!reg.isReplSF, reg.isDirectAllocSF)
 
+    val victimRetryHit = VecInit(io.victimRetry.flatten.map(r =>
+        r.valid && r.bits.hnTxnID === reg.hnTxnID && reg.isWaitDir)).asUInt.orR
     val sfRespHit   = reg.isWaitDir & io.respDir.sf.valid & io.respDir.sf.bits.hnTxnID === reg.hnTxnID
     val llcRespHit  = reg.isWaitDir & io.respDir.llc.valid & io.respDir.llc.bits.hnTxnID === reg.hnTxnID
     val dirRespHit  = sfRespHit | llcRespHit
@@ -304,7 +307,8 @@ class ReplaceEntry(implicit p: Parameters) extends DJModule {
         }
 
         is(WAITDIR) {
-            when(dirRespHit) { next.state := Mux(sfRespHit, RESPCMT, Mux(needReplLLC, Mux(localCleanLLCVictim, SAVEDATA, UPDATEID), SAVEDATA)) }
+            when(victimRetryHit) { next.state := WRIDIR }
+                .elsewhen(dirRespHit) { next.state := Mux(sfRespHit, RESPCMT, Mux(needReplLLC, Mux(localCleanLLCVictim, SAVEDATA, UPDATEID), SAVEDATA)) }
         }
 
         is(UPDATEID) {
@@ -435,6 +439,7 @@ class ReplaceCM(implicit p: Parameters) extends DJModule {
         })
         val writeDirDone = Flipped(Valid(new HnTxnID))
 
+        val victimRetry = Vec(djparam.nrDirBank, Vec(2, Flipped(Valid(new HnTxnID))))
         val respDir = new DJBundle {
             val llc = Flipped(Valid(new DirEntry("llc") with HasHnTxnID))
             val sf  = Flipped(Valid(new DirEntry("sf") with HasHnTxnID))
@@ -500,6 +505,7 @@ class ReplaceCM(implicit p: Parameters) extends DJModule {
     }
 
     entries.foreach { e =>
+        e.io.victimRetry := io.victimRetry
         e.io.config      := io.config
         e.io.cmResp      := io.cmResp
         e.io.respDir     := io.respDir

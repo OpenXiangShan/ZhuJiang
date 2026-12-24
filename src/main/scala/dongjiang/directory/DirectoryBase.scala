@@ -63,6 +63,9 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         val write   = Flipped(Decoupled(new DirEntry(dirType) with HasPackHnIdx with HasDirectAlloc))
         val resp    = Valid(new DirEntry(dirType) with HasHnTxnID { val toRepl = Bool() })
         val unlock  = Flipped(Valid(new PackHnIdx))
+        val front_s1 = Flipped(Valid(new Addr))
+        val victim = Valid(new Addr)
+        val victimRetry = Valid(new HnTxnID)
     })
 
     require(readDirLatency == 4)
@@ -151,6 +154,8 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val reservationNext = WireInit(reservationTable)
 
     val shiftReg = RegInit(0.U.asTypeOf(new Shift))
+    val noVictim_d3 = Wire(Bool())
+    val noVictim_d4 = RegNext(noVictim_d3, false.B)
 
     val resetDoneReg = RegEnable(true.B, false.B, metaArray.io.req.ready & replArray.io.rreq.ready & replArray.io.wreq.ready)
     HardwareAssertion.withEn(!(metaArray.io.req.ready ^ io.write.ready), resetDoneReg & !shiftReg.replWillWrite)
@@ -228,7 +233,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val wriNoHit_d0         = io.write.fire & !io.write.bits.hit & !io.write.bits.directAlloc
     val writeAny_d0         = writeHit_d0 | writeDirectAlloc_d0 | wriNoHit_d0
     val read_d0             = io.read.fire
-    val repl_d0             = shiftReg.updTagMeta_d4
+    val repl_d0             = shiftReg.updTagMeta_d4 && !noVictim_d4
 
     val reqSet_d0 = Mux(repl_d0, req_d4.Addr.set, Mux(io.write.valid, io.write.bits.Addr.set, io.read.bits.Addr.set))
 
@@ -265,7 +270,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     replArray.io.rreq.valid := (writeAny_d0 | read_d0) & resetDoneReg
     replArray.io.rreq.bits  := Mux(io.write.valid, io.write.bits.Addr.set, io.read.bits.Addr.set)
 
-    replArray.io.wreq.valid        := shiftReg.wriUpdRepl_d4 | shiftReg.updTagMeta_d4 | (shiftReg.outDirResp_d4 & readHitReg_d4)
+    replArray.io.wreq.valid        := (shiftReg.wriUpdRepl_d4 | shiftReg.updTagMeta_d4 | (shiftReg.outDirResp_d4 & readHitReg_d4)) && !noVictim_d4
     replArray.io.wreq.bits.addr    := req_d4.Addr.set
     replArray.io.wreq.bits.data(0) := newReplMesReg_d4
     HardwareAssertion.withEn(replArray.io.rreq.ready, replArray.io.rreq.valid)
@@ -319,7 +324,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val replWayReg_d3    = RegEnable(replWay_d2, shiftReg.req(D2))
     val hitWay_d3        = PriorityEncoder(hitVec_d3)
     val invWay_d3        = PriorityEncoder(invalidVec_d3)
-    val selWay_d3 = PriorityMux(
+    val normalSelWay_d3 = PriorityMux(
         Seq(
             hit_d3           -> hitWay_d3,
             hasInvalid_d3    -> invWay_d3,
@@ -327,6 +332,38 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
             true.B           -> replWayReg_d3
         )
     )
+    val selectingVictim_d3 = shiftReg.read(D3) && shiftReg.repl(D3) && !shiftReg.write(D3)
+    // Only the short pre-lock window needs addresses; older owners use way locks.
+    val flight = Seq(D1, D2, D4).map { stage =>
+        val req = Wire(Valid(new Addr))
+        req.valid := shiftReg.read(stage) && !shiftReg.repl(stage) && !shiftReg.write(stage)
+        req.bits.addr := reqSftReg(stage).addr
+        req
+    } :+ io.front_s1
+    val flightWayVec_d3 = VecInit(addrVec_d3.zip(metaValVec_d3).map { case (addr, valid) =>
+        valid && flight.map(req => req.valid && req.bits.Addr.dirBank === io.dirBank &&
+            req.bits.Addr.useAddr === addr.Addr.useAddr).reduce(_ || _)
+    }).asUInt
+    // Bypass only the owner established after D2 sampled the lock table.
+    val reservedSfWay_d4 = RegNext(pendingAllocValid_d3, false.B)
+    val acquiredWay_d4 = shiftReg.read(D4) && (readHitReg_d4 || (shiftReg.repl(D4) && !noVictim_d4))
+    val newOwnerWay_d3 = Mux(reqSet_d3 === req_d4.Addr.set && (acquiredWay_d4 || reservedSfWay_d4),
+        selWayOHReg_d4, 0.U)
+    val victimBusy_d3 = useWayVecReg_d3 | newOwnerWay_d3 | flightWayVec_d3
+    val eligibleWay_d3 = ~victimBusy_d3
+    val invalidWay_d3 = (~metaValVec_d3.asUInt) & eligibleWay_d3
+    val hasVictim_d3 = eligibleWay_d3.orR
+    val victimWay_d3 = PriorityMux(Seq(
+        invalidWay_d3.orR -> PriorityEncoder(invalidWay_d3),
+        !victimBusy_d3(replWayReg_d3) -> replWayReg_d3,
+        true.B -> PriorityEncoder(eligibleWay_d3)))
+    noVictim_d3 := selectingVictim_d3 && !hasVictim_d3
+    val selWay_d3 = Mux(selectingVictim_d3, victimWay_d3, normalSelWay_d3)
+    io.victim.valid := selectingVictim_d3 && hasVictim_d3 && metaValVec_d3(selWay_d3)
+    io.victim.bits.addr := addrVec_d3(selWay_d3).addr
+    io.victimRetry.valid := noVictim_d4
+    io.victimRetry.bits.hnTxnID := req_d4.hnIdx.getTxnID
+
     dontTouch(selIsUsingReg_d3)
     dontTouch(unuseWayReg_d3)
     dontTouch(replWayReg_d3)
@@ -367,7 +404,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
             val readMiss  = read_d3 & reqHit & !hit_d3
             val readHit   = read_d3 & reqHit & hit_d3
             val write     = write_d3 & reqHit
-            val readRepl  = readRepl_d3 & reqHit
+            val readRepl  = readRepl_d3 & reqHit & !noVictim_d3
             val wriRepl   = wriRepl_d3 & reqHit
 
             unLockHitVec2(i)(j) := unLockHit
@@ -449,7 +486,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         lockTable := lockNext
     }
 
-    io.resp.valid := shiftReg.outDirResp_d4
+    io.resp.valid := shiftReg.outDirResp_d4 && !noVictim_d4
     io.resp.bits  := respReg_d4
 
     HAssert.withEn(!io.write.bits.hit, io.write.valid && io.write.bits.directAlloc)

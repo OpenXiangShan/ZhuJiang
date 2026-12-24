@@ -61,6 +61,8 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
         val updPosTag  = Flipped(Valid(new Addr with HasAddrValid with HasPackHnIdx))
         val updPosNest = if (hasBBN) Some(Flipped(Valid(new PosCanNest))) else None
         val cleanPoS   = Flipped(Valid(new PosClean))
+        val victim = Vec(2, Flipped(Valid(new Addr)))
+        val front_s1 = Valid(new Addr)
 
         val fastResp = Decoupled(new RespFlit)
 
@@ -146,6 +148,10 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     posAlloc_s0.valid     := block.io.chiTask_s0.valid
     posAlloc_s0.bits.addr := block.io.chiTask_s0.bits.addr
     posTable.io.alloc_s0  := posAlloc_s0
+    // Address intent is independent of victim selection to avoid an arbitration loop.
+    io.front_s1.valid := RegNext(posAlloc_s0.valid, false.B)
+    io.front_s1.bits.addr := RegEnable(posAlloc_s0.bits.addr, posAlloc_s0.valid)
+    posTable.io.victim := io.victim
     posTable.io.retry_s1  := block.io.retry_s1
     posTable.io.clean     := io.cleanPoS
     posTable.io.updTag    := io.updPosTag

@@ -142,6 +142,8 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
     chiXbar.io.cBusy := RegNext(Cat(0.U(1.W), posBusy))
 
     frontends.zipWithIndex.foreach { case (f, i) =>
+        f.io.victim := directory.io.victim(i)
+        directory.io.front_s1(i) := f.io.front_s1
         f.io.respDir   := directory.io.rRespVec(i)
         f.io.reqPosVec := backend.io.reqPosVec2(i)
         f.io.updPosTag := backend.io.updPosTag
@@ -156,6 +158,7 @@ class DongJiang(lanNode: Node, bbnNode: Option[Node] = None)(implicit p: Paramet
     directory.io.write  <> backend.io.writeDir
     directory.io.unlock := backend.io.unlock
 
+    backend.io.victimRetry := directory.io.victimRetry
     backend.io.respDir  := directory.io.wResp
     backend.io.fastResp <> fastRRArb(frontends.map(_.io.fastResp))
     backend.io.dataResp := dataBlock.io.resp

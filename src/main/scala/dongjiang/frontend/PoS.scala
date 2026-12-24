@@ -132,6 +132,7 @@ class PosSet(implicit p: Parameters) extends DJModule {
         val block_s1 = Output(Bool())
         val hnIdx_s1 = Valid(new HnIndex)
         val retry_s1 = Input(Bool())
+        val victim = Vec(2, Flipped(Valid(new Addr)))
 
         val reqPoS  = Flipped(Valid(new ChiChnlBundle))
         val posResp = Valid(UInt(posWayBits.W))
@@ -151,6 +152,15 @@ class PosSet(implicit p: Parameters) extends DJModule {
 
     val esVec = VecInit(entries.map(_.io.state))
 
+    // D3 selection and D4 publication protect the unregistered-address window.
+    val publishedVictim = Wire(Valid(new Addr))
+    publishedVictim.valid := io.updTag.valid && io.updTag.bits.addrVal
+    publishedVictim.bits.addr := io.updTag.bits.addr
+    val knownVictims = io.victim.toSeq :+ publishedVictim
+    val victimMatch_s0 = knownVictims.map(v => v.valid &&
+        v.bits.Addr.dirBank === io.dirBank && v.bits.Addr.posSet === io.posSet &&
+        v.bits.Addr.posTag === io.alloc_s0.bits.Addr.posTag).reduce(_ || _)
+
     val allocReg_s1    = RegInit(Valid(new Addr with HasChiChannel).Lit(_.valid -> false.B))
     val allocWayReg_s1 = Reg(UInt(posWayBits.W))
 
@@ -163,7 +173,8 @@ class PosSet(implicit p: Parameters) extends DJModule {
     HardwareAssertion.withEn(PopCount(matTagVec_s0) <= 1.U, io.alloc_s0.valid)
 
     val useWay_s1  = Mux(allocReg_s1.valid, ~UIntToOH(allocWayReg_s1), Fill(posWays, 1.U))
-    val freeVec_s0 = Cat(esVec.map(!_.valid).reverse) & useWay_s1
+    val backendMask = Wire(UInt(posWays.W))
+    val freeVec_s0 = Cat(esVec.map(!_.valid).reverse) & useWay_s1 & ~backendMask
     val hasFree_s0 = freeVec_s0(djparam.posWays - 3, 0).orR
     val freeWay_s0 = PriorityEncoder(freeVec_s0)
 
@@ -174,7 +185,7 @@ class PosSet(implicit p: Parameters) extends DJModule {
 
     val matchReqS1_s0 = allocReg_s1.valid & allocTag_s0 === allocReg_s1.bits.Addr.posTag
 
-    val block_s0 = Mux(io.alloc_s0.bits.isSnp, blockSnp_s0, blockReq_s0) | matchReqS1_s0 | lockReg | io.reqPoS.valid
+    val block_s0 = Mux(io.alloc_s0.bits.isSnp, blockSnp_s0, blockReq_s0) | matchReqS1_s0 | victimMatch_s0
 
     allocReg_s1.valid := io.alloc_s0.valid & !block_s0
     when(io.alloc_s0.valid) {
@@ -182,14 +193,17 @@ class PosSet(implicit p: Parameters) extends DJModule {
         allocWayReg_s1   := Mux(canNest_s0, matTagWay_s0, freeWay_s0)
     }
 
-    io.sleep_s1              := RegNext(io.alloc_s0.valid & hasMatTag)
-    io.block_s1              := RegNext(io.alloc_s0.valid & block_s0) | io.reqPoS.valid
-    io.hnIdx_s1.valid        := RegNext(io.alloc_s0.valid) & !io.reqPoS.valid
+    val victimMatch_s1 = allocReg_s1.valid && knownVictims.map(v => v.valid &&
+        v.bits.Addr.dirBank === io.dirBank && v.bits.Addr.posSet === io.posSet &&
+        v.bits.Addr.posTag === allocReg_s1.bits.Addr.posTag).reduce(_ || _)
+    io.sleep_s1              := RegNext(io.alloc_s0.valid && (hasMatTag || victimMatch_s0), false.B) || victimMatch_s1
+    io.block_s1              := RegNext(io.alloc_s0.valid & block_s0, false.B) || victimMatch_s1
+    io.hnIdx_s1.valid        := RegNext(io.alloc_s0.valid, false.B)
     io.hnIdx_s1.bits.dirBank := io.dirBank
     io.hnIdx_s1.bits.pos.set := io.posSet
     io.hnIdx_s1.bits.pos.way := allocWayReg_s1
 
-    val freeVec = Cat(esVec.map(!_.valid).reverse)
+    val freeVec = Cat(esVec.map(!_.valid).reverse) & useWay_s1
     val replSelWay = PriorityMux(
         Seq(
             (io.reqPoS.bits.isReq & freeVec(posWays - 1)) -> (posWays - 1).U,
@@ -198,6 +212,7 @@ class PosSet(implicit p: Parameters) extends DJModule {
         )
     )
     val reqPosFire = io.reqPoS.valid & freeVec(replSelWay) & !lockReg
+    backendMask := Mux(reqPosFire, UIntToOH(replSelWay, posWays), 0.U)
 
     io.posResp.valid := RegNext(reqPosFire, false.B)
     io.posResp.bits  := RegEnable(replSelWay, reqPosFire)
@@ -222,10 +237,11 @@ class PosSet(implicit p: Parameters) extends DJModule {
         e.io.hnIdx.dirBank      := io.dirBank
         e.io.hnIdx.pos.set      := io.posSet
         e.io.hnIdx.pos.way      := i.U
-        e.io.alloc.valid        := Mux(io.reqPoS.valid, replReqHit, allocHit)
-        e.io.alloc.bits.addrVal := !io.reqPoS.valid
-        e.io.alloc.bits.addr    := Mux(io.reqPoS.valid, 0.U, allocReg_s1.bits.addr)
-        e.io.alloc.bits.channel := Mux(io.reqPoS.valid, io.reqPoS.bits.channel, allocReg_s1.bits.channel)
+        e.io.alloc.valid        := replReqHit || allocHit
+        e.io.alloc.bits.addrVal := !replReqHit
+        e.io.alloc.bits.addr    := Mux(replReqHit, 0.U, allocReg_s1.bits.addr)
+        e.io.alloc.bits.channel := Mux(replReqHit, io.reqPoS.bits.channel, allocReg_s1.bits.channel)
+        assert(!(replReqHit && allocHit))
         e.io.updTag             := io.updTag
         e.io.clean              := io.clean
         io.stateVec(i)          := e.io.state
@@ -236,7 +252,7 @@ class PosSet(implicit p: Parameters) extends DJModule {
     io.wakeup := Mux1H(entries.map(_.io.wakeup.valid), entries.map(_.io.wakeup))
 
     HAssert(PopCount(entries.map(_.io.wakeup.valid)) <= 1.U)
-    HAssert.withEn(!VecInit(esVec.map(es => es.valid & es.tagVal & es.addr === allocReg_s1.bits.addr)).asUInt.orR, allocReg_s1.valid)
+    HAssert.withEn(!VecInit(esVec.map(es => es.valid & es.tagVal & es.addr === allocReg_s1.bits.addr)).asUInt.orR, allocReg_s1.valid && !io.retry_s1)
     HAssert.withEn(!VecInit(esVec.map(es => es.valid & es.tagVal & es.addr === io.updTag.bits.addr)).asUInt.orR, io.updTag.valid & io.updTag.bits.addrVal)
 
     ZJPerf.whenEnabled {
@@ -277,6 +293,7 @@ class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
         val block_s1 = Output(Bool())
         val hnIdx_s1 = Output(new HnIndex)
         val retry_s1 = Input(Bool())
+        val victim = Vec(2, Flipped(Valid(new Addr)))
 
         val reqPosVec  = Vec(posSets, Flipped(Valid(new ChiChnlBundle)))
         val posRespVec = Vec(posSets, Valid(UInt(posWayBits.W)))
@@ -309,6 +326,7 @@ class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
         set.io.reqPoS.valid := io.reqPosVec(i).valid
         set.io.reqPoS.bits  := io.reqPosVec(i).bits
 
+        set.io.victim := io.victim
         set.io.retry_s1 := io.retry_s1
 
         set.io.clean  := io.clean

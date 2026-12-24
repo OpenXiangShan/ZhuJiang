@@ -36,6 +36,7 @@ class Backend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule {
             val sf  = Valid(new DirEntry("sf") with HasPackHnIdx with HasDirectAlloc)
         })
 
+        val victimRetry = Vec(djparam.nrDirBank, Vec(2, Flipped(Valid(new HnTxnID))))
         val respDir = new DJBundle {
             val llc = Flipped(Valid(new DirEntry("llc") with HasHnTxnID))
             val sf  = Flipped(Valid(new DirEntry("sf") with HasHnTxnID))
@@ -82,6 +83,7 @@ class Backend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule {
     io.rxRsp.ready := true.B
 
     io.reqPosVec2 <> replCM.io.reqPosVec2
+    replCM.io.victimRetry := io.victimRetry
     io.updPosTag  := replCM.io.updPosTag
     if (hasBBN) {
         io.updPosNest.get := fastQosRRArb.validOut(Seq(readCM.io.updPosNest.get, writeCM.io.updPosNest.get))

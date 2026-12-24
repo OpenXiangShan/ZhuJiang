@@ -31,6 +31,9 @@ class Directory(isTop: Boolean = false)(implicit p: Parameters) extends DJModule
             val sf  = Valid(new DirEntry("sf") with HasHnTxnID)
         }
 
+        val front_s1 = Vec(djparam.nrDirBank, Flipped(Valid(new Addr)))
+        val victim = Vec(djparam.nrDirBank, Vec(2, Valid(new Addr)))
+        val victimRetry = Vec(djparam.nrDirBank, Vec(2, Valid(new HnTxnID)))
         val unlock = Flipped(Valid(new PackHnIdx))
     })
 
@@ -38,6 +41,12 @@ class Directory(isTop: Boolean = false)(implicit p: Parameters) extends DJModule
     val sfs  = Seq.fill(djparam.nrDirBank)(Module(new DirectoryBase("sf", !isTop)))
 
     llcs.zip(sfs).zipWithIndex.foreach { case ((llc, sf), i) =>
+        llc.io.front_s1 := io.front_s1(i)
+        sf.io.front_s1 := io.front_s1(i)
+        io.victim(i)(0) := llc.io.victim
+        io.victim(i)(1) := sf.io.victim
+        io.victimRetry(i)(0) := llc.io.victimRetry
+        io.victimRetry(i)(1) := sf.io.victimRetry
         llc.io.config  := io.config
         sf.io.config   := io.config
         llc.io.dirBank := i.U

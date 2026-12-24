@@ -85,7 +85,7 @@ class TaskEntry(nidBits: Int, sort: Boolean, timeout: Int)(implicit p: Parameter
     }
 
     io.state.valid   := taskReg.isValid
-    io.state.release := RegNext(taskReg.isValid) & taskReg.isFree
+    io.state.release := RegNext(taskReg.isValid, false.B) & taskReg.isFree
     io.state.addr    := taskReg.addr
     io.state.value   := taskReg.state
     io.state.nid     := nidReg.getOrElse(0.U)
