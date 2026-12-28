@@ -61,7 +61,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val io = IO(new Bundle {
         val config  = Input(new DJConfigIO())
         val dirBank = Input(UInt(dirBankBits.W))
-        val read    = Flipped(Decoupled(new Addr(dirType) with HasPackHnIdx))
+        val read    = Flipped(Decoupled(new Addr(dirType) with HasPackHnIdx with HasPselTrain))
         val write   = Flipped(Decoupled(new DirEntry(dirType) with HasPackHnIdx with HasDirectAlloc))
         val resp    = Valid(new DirEntry(dirType) with HasHnTxnID { val toRepl = Bool() })
         val unlock  = Flipped(Valid(new PackHnIdx))
@@ -160,7 +160,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     val reqSftReg = Reg(
         Vec(
             readDirLatency,
-            new DJBundle with HasAddr with HasPackHnIdx {
+            new DJBundle with HasAddr with HasPackHnIdx with HasPselTrain {
                 override def addrType: String = dirType
                 val metaVec  = Vec(param.nrMetas, new ChiState(dirType))
                 val wriWayOH = UInt(param.ways.W)
@@ -172,6 +172,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         reqSftReg.last.hnIdx    := Mux(io.write.valid, io.write.bits.hnIdx, io.read.bits.hnIdx)
         reqSftReg.last.wriWayOH := Mux(io.write.valid, io.write.bits.wayOH, 0.U)
         reqSftReg.last.metaVec  := Mux(io.write.valid, io.write.bits.metaVec, 0.U.asTypeOf(reqSftReg.last.metaVec))
+        reqSftReg.last.pselTrain := io.read.fire && io.read.bits.pselTrain
     }
     reqSftReg.zipWithIndex.foreach { case (sft, i) =>
         if (i > 0) { when(shiftReg.req.orR | io.read.fire | io.write.fire) { reqSftReg(i - 1) := sft } }
@@ -365,10 +366,10 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
         val psel = RegInit(512.U(10.W))
         val srripLeader = reqSet_d3(4, 0) === 0.U
         val brripLeader = reqSet_d3(4, 0) === 1.U
-        val readMiss = read_d3 && !hit_d3
-        when(readMiss && srripLeader && !psel.andR) {
+        val trainingMiss = read_d3 && !hit_d3 && req_d3.pselTrain
+        when(trainingMiss && srripLeader && !psel.andR) {
             psel := psel + 1.U
-        }.elsewhen(readMiss && brripLeader && psel.orR) {
+        }.elsewhen(trainingMiss && brripLeader && psel.orR) {
             psel := psel - 1.U
         }
         val useBrrip = brripLeader || (!srripLeader && psel(9))
