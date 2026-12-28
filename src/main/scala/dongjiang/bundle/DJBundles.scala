@@ -67,6 +67,10 @@ class Addr(dirType: String = "llc")(implicit p: Parameters) extends DJBundle wit
     override def addrType: String = dirType
 }
 
+trait HasPselTrain { this: DJBundle =>
+    val pselTrain = Bool()
+}
+
 trait HasAddrValid { this: DJBundle =>
     val addrVal = Bool()
 }
