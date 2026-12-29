@@ -19,24 +19,17 @@ class ClockGate extends BlackBox with HasBlackBoxInline {
   override val desiredName = modName
   setInline(s"$modName.sv",
     s"""
-      |// VCS coverage exclude_file
       |module $modName (
       |  input  wire TE,
       |  input  wire E,
       |  input  wire CK,
       |  output wire Q
       |);
-      |`ifdef SYNTHESIS
-      |  assign Q = CK;
-      |`elsif BYPASS_CLOCKGATE
-      |  assign Q = CK;
-      |`else
       |  reg EN;
       |  always_latch begin
       |    if(!CK) EN = TE | E;
       |  end
       |  assign Q = CK & EN;
-      |`endif
       |endmodule""".stripMargin)
 }
 
