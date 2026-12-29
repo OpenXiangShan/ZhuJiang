@@ -55,7 +55,7 @@ class DirectoryBase(dirType: String, powerCtl: Boolean)(implicit p: Parameters) 
     override val desiredName = s"Directory${dirType.toUpperCase}"
     val param                = new DirParam(dirType)
     val repl                 = ReplacementPolicy.fromString("plru", param.ways)
-    private val useDrrip = dirType == "llc"
+    private val useDrrip = false
     private val replacementBits = if (useDrrip) 2 * param.ways else repl.nBits
 
     val io = IO(new Bundle {
