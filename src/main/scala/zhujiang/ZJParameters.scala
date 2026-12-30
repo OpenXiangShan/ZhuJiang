@@ -206,6 +206,7 @@ case class ZJParameters(
     hnxOutstanding: Int = 64 * 4,
     hnxDirSRAMBank: Int = 2,
     hnxPipelineDepth: Int = 0,
+    prefetchTgtHnFilter: Boolean = false,
     splitFlit: Boolean = true,
     r2rPos: Seq[Int] = Seq(),
     nodeParams: Seq[NodeParam] = Seq(),

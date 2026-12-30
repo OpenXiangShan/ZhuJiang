@@ -39,6 +39,11 @@ class DataBlock(isTop: Boolean = false)(implicit p: Parameters) extends DJModule
     io.txDat.bits.DataID := Mux(dbToCHI, datBuf.io.toCHI.bits.dat.DataID, datBuf.io.dsResp.bits.getDataID)
     io.txDat.bits.Data   := Mux(dbToCHI, datBuf.io.toCHI.bits.dat.Data, datBuf.io.dsResp.bits.beat)
     io.txDat.bits.BE     := Mux(dbToCHI, datBuf.io.toCHI.bits.dat.BE, Fill(djparam.BeatByte, 1.U))
+    // A buffered memory return remains memory; reading resident DS data is on-chip.
+    // FwdState on other DAT opcodes retains its original meaning.
+    when(io.txDat.bits.Opcode === DatOpcode.CompData || io.txDat.bits.Opcode === DatOpcode.DataSepResp) {
+        io.txDat.bits.DataSource := Mux(dbToCHI, datBuf.io.toCHI.bits.dat.DataSource, ReturnDataSource.HomeCache.U)
+    }
 
     io.rxDat.ready := datBuf.io.fromCHI.ready
 

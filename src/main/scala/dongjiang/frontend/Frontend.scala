@@ -51,6 +51,8 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
 
         val readDir = Decoupled(new Addr with HasPackHnIdx)
         val respDir = Flipped(Valid(new DirMsg))
+        val prefetchProbeAddr = Input(UInt(addrBits.W))
+        val prefetchProbeBusy = Output(Bool())
 
         val cmtTask = Valid(new CommitTask with HasHnTxnID)
 
@@ -92,6 +94,16 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     decode.io.config   := io.config
 
     posTable.io.dirBank := io.dirBank
+
+    posTable.io.probeAddr := io.prefetchProbeAddr
+    private val taskBuffers = Seq(reqTaskBuf, hprTaskBuf) ++ snpTaskBuf.toSeq
+    taskBuffers.foreach(_.io.probeAddr := io.prefetchProbeAddr)
+    private val ingressProbeHit = Seq(io.rxReq, io.rxHpr).map(req => req.valid &&
+        req.bits.Addr(addrBits - 1, offsetBits) === io.prefetchProbeAddr(addrBits - 1, offsetBits)
+    ).reduce(_ || _)
+    io.prefetchProbeBusy := posTable.io.probeHit || taskBuffers.map(_.io.probeHit).reduce(_ || _) ||
+        ingressProbeHit || (io.readDir.valid &&
+        io.readDir.bits.addr(addrBits - 1, offsetBits) === io.prefetchProbeAddr(addrBits - 1, offsetBits))
 
     io.getAddrVec.zip(posTable.io.getAddrVec).foreach { case (a, b) => a <> b }
     io.reqDB_s1      <> block.io.reqDB_s1

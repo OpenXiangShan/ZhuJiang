@@ -76,7 +76,7 @@ class AxiBridgeCtrlMachine(
     private val size     = Mux(payload.info.size > busSize, busSize, payload.info.size)
     private val cache    = Cat(false.B, false.B, !payload.info.device, payload.info.ewa)
     axi.aw.valid      := valid && payload.state.axiWaddr && !waiting.orR
-    axi.aw.bits       := DontCare
+    axi.aw.bits       := 0.U.asTypeOf(new AWFlit(axiParams))
     axi.aw.bits.id    := io.idx
     axi.aw.bits.addr  := payload.info.addr
     axi.aw.bits.len   := len
@@ -86,7 +86,7 @@ class AxiBridgeCtrlMachine(
     axi.aw.bits.qos   := payload.info.qos
 
     axi.ar.valid      := valid && payload.state.axiRaddr && !waiting.orR
-    axi.ar.bits       := DontCare
+    axi.ar.bits       := 0.U.asTypeOf(new ARFlit(axiParams))
     axi.ar.bits.id    := io.idx
     axi.ar.bits.addr  := payload.info.addr
     axi.ar.bits.len   := len

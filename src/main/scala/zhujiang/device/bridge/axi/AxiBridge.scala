@@ -20,7 +20,12 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val tagOffset      = 6
     require(node.nodeType == NodeType.S)
     private val _axiP     = node.axiDevParams.get.extPortParams.getOrElse(AxiParams(idBits = log2Ceil(node.outstanding)))
-    private val axiParams = _axiP.copy(dataBits = dw, addrBits = raw)
+    // ID outstanding is reserved for the local request-only hint engine.
+    // Root diplomacy master range must likewise be [0, outstanding + 1).
+    private val axiParams = _axiP.copy(
+        dataBits = dw, addrBits = raw,
+        idBits = _axiP.idBits.max(log2Ceil(node.outstanding + 1)), userBits = _axiP.userBits.max(1)
+    )
 
     val icn     = IO(new DeviceIcnBundle(node))
     val axi     = IO(new AxiBundle(axiParams))
@@ -40,7 +45,14 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
 
     private def axSelFunc(self: AXFlit, other: AXFlit): Bool = self.qos >= other.qos
     private val awArb = Module(new ConditionVipArbiter(new AXFlit(axiParams), node.outstanding, axSelFunc))
-    axi.aw <> awArb.io.out
+    private val hintEnvelope = Module(new PrefetchTgtEnvelope(axiParams, node.outstanding))
+    hintEnvelope.io.normalAw <> awArb.io.out
+    axi.aw <> hintEnvelope.io.aw
+    axi.w <> hintEnvelope.io.w
+    hintEnvelope.io.b <> axi.b
+    hintEnvelope.io.normalB.ready := true.B
+    private val hintQueue = Module(new Queue(UInt(raw.W), entries = 2))
+    hintEnvelope.io.hint <> hintQueue.io.deq
 
     private val arArb = Module(new ConditionVipArbiter(new AXFlit(axiParams), node.outstanding, axSelFunc))
     axi.ar <> arArb.io.out
@@ -51,8 +63,9 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     dataBuffer.io.icn.valid := icn.rx.data.get.valid
     dataBuffer.io.icn.bits  := icn.rx.data.get.bits.asTypeOf(dataBuffer.io.icn.bits)
     icn.rx.data.get.ready   := dataBuffer.io.icn.ready
-    axi.w                   <> dataBuffer.io.axi
+    hintEnvelope.io.normalW <> dataBuffer.io.axi
 
+    private val snCBusy = Wire(UInt(3.W))
     private val cms = for (idx <- 0 until node.outstanding) yield {
         val cm = Module(new AxiBridgeCtrlMachine(node, axiParams, node.outstanding, compareTag))
         cm.suggestName(s"cm_$idx")
@@ -62,6 +75,7 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         cm.io.idx                          := idx.U
         icnRspArb.io.in(idx).valid         := cm.icn.tx.resp.valid
         icnRspArb.io.in(idx).bits          := cm.icn.tx.resp.bits.asTypeOf(icn.tx.resp.get.bits.cloneType)
+        icnRspArb.io.in(idx).bits.CBusy    := snCBusy
         cm.icn.tx.resp.ready               := icnRspArb.io.in(idx).ready
         awArb.io.in(idx)                   <> cm.axi.aw
         arArb.io.in(idx)                   <> cm.axi.ar
@@ -73,7 +87,8 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         case chn: DecoupledIO[Data] => chn.valid
         case _                      => false.B
     })
-    working := RegNext(Cat(cms.map(_.io.info.valid) ++ chiTxV).orR)
+    working := RegNext(Cat(cms.map(_.io.info.valid) ++ chiTxV).orR, false.B) ||
+        hintEnvelope.io.working || hintQueue.io.deq.valid
 
     private val wSeq    = cms.map(_.axi.w)
     private val awQueue = Module(new Queue(UInt(node.outstanding.W), entries = node.outstanding))
@@ -92,25 +107,35 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val shouldBeWaited    = cms.map(cm => cm.io.info.valid && !cm.io.wakeupOut.valid && cm.io.info.bits.isSnooped)
     private val cmAddrSeq         = cms.map(cm => cm.io.info.bits.addr)
     private val req               = icn.rx.req.get.bits.asTypeOf(new ReqFlit(true))
-    private val isWriteReq        = req.Opcode =/= ReqOpcode.ReadNoSnp
+    private val isHint            = req.Opcode === ReqOpcode.PrefetchTgt
+    private val isWriteReq        = !isHint && req.Opcode =/= ReqOpcode.ReadNoSnp
+    hintQueue.io.enq.valid := icn.rx.req.get.valid && isHint
+    hintQueue.io.enq.bits := req.Addr
+    // Hints never block demand ingress or allocate a normal CM; overflow may drop.
     private val reqTagMatchVec    = VecInit(shouldBeWaited.zip(cmAddrSeq).map(elm => elm._1 && compareTag(elm._2, req.Addr)))
     private val reqTagMatchVecReg = RegEnable(reqTagMatchVec, icn.rx.req.get.fire)
     private val waitNum           = PopCount(reqTagMatchVecReg)
 
     private val busyEntries = cms.map(_.io.info.valid)
+    // Preserve original SN occupancy semantics without restoring pure-prefetch CMs.
+    private val busyCmCountForFeedback = PopCount(busyEntries)
+    snCBusy := PriorityMux(Seq(
+        (busyCmCountForFeedback * 2.U < node.outstanding.U) -> 0.U(3.W),
+        (busyCmCountForFeedback * 4.U < (node.outstanding * 3).U) -> 1.U(3.W),
+        (busyCmCountForFeedback * 10.U < (node.outstanding * 9).U) -> 2.U(3.W),
+        true.B -> 3.U(3.W)))
     private val enqCtrl     = PickOneLow(busyEntries)
 
-    icn.rx.req.get.ready := enqCtrl.valid
-    axi.b.ready          := true.B
+    icn.rx.req.get.ready := isHint || enqCtrl.valid
 
     for ((cm, idx) <- cms.zipWithIndex) {
-        cm.icn.rx.req.valid  := icn.rx.req.get.valid && enqCtrl.bits(idx)
+        cm.icn.rx.req.valid  := icn.rx.req.get.valid && !isHint && enqCtrl.bits(idx)
         cm.icn.rx.req.bits   := icn.rx.req.get.bits.asTypeOf(new ReqFlit(true))
         cm.icn.rx.data.valid := dataBuffer.io.toCmDat.valid && dataBuffer.io.toCmDat.bits.TxnID === idx.U
         cm.icn.rx.data.bits  := dataBuffer.io.toCmDat.bits
 
-        cm.axi.b.valid     := axi.b.valid && axi.b.bits.id === idx.U
-        cm.axi.b.bits      := axi.b.bits
+        cm.axi.b.valid     := hintEnvelope.io.normalB.valid && hintEnvelope.io.normalB.bits.id === idx.U
+        cm.axi.b.bits      := hintEnvelope.io.normalB.bits
         cm.io.readDataFire := axi.r.fire && axi.r.bits.id === idx.U
         cm.io.readDataLast := axi.r.bits.last
         cm.io.waitNum      := waitNum
@@ -126,6 +151,8 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     readDataPipe.io.enq.bits        := DontCare
     readDataPipe.io.enq.bits.Data   := axi.r.bits.data
     readDataPipe.io.enq.bits.Opcode := DatOpcode.CompData
+    // Includes normal DDR and controller-local prefetch reuse.
+    readDataPipe.io.enq.bits.DataSource := zhujiang.chi.ReturnDataSource.Memory.U
     if (dw == 512) {
         readDataPipe.io.enq.bits.DataID := 0.U
     } else if (dw == 256) {
@@ -136,13 +163,14 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         require(requirement = false, s"illegal DW $dw")
     }
     readDataPipe.io.enq.bits.TxnID   := ctrlSel.returnTxnId.get
-    readDataPipe.io.enq.bits.SrcID   := 0.U
+    readDataPipe.io.enq.bits.SrcID   := node.nodeId.U
     readDataPipe.io.enq.bits.TgtID   := ctrlSel.returnNid.get
     readDataPipe.io.enq.bits.HomeNID := ctrlSel.srcId
     readDataPipe.io.enq.bits.DBID    := ctrlSel.txnId
     readDataPipe.io.enq.bits.Resp    := "b010".U
     readDataPipe.io.enq.bits.RespErr := axi.r.bits.resp
     readDataPipe.io.enq.bits.QoS     := ctrlSel.qos
+    readDataPipe.io.enq.bits.CBusy   := snCBusy
     readDataPipe.io.enq.bits.BE      := Mux(ctrlSel.size === 6.U, Fill(bew, true.B), MaskGen(ctrlSel.addr, ctrlSel.size, bew))
 
     connIcn(icn.tx.data.get, readDataPipe.io.deq)
@@ -153,23 +181,27 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         val arIssueTickVec    = Reg(Vec(node.outstanding, UInt(32.W)))
         val awIssueTickVec    = Reg(Vec(node.outstanding, UInt(32.W)))
         val readResponseFire  = axi.r.fire && axi.r.bits._last
-        val writeResponseFire = axi.b.fire
+        val writeResponseFire = hintEnvelope.io.normalB.fire
         val arIssueOnResponse = axi.ar.fire && axi.ar.bits.id === axi.r.bits.id
         val awIssueOnResponse = axi.aw.fire && axi.aw.bits.id === axi.b.bits.id
         val arToLastRLatency  = cycleTick - Mux(arIssueOnResponse, cycleTick, arIssueTickVec(axi.r.bits.id))
-        val awToBLatency      = cycleTick - Mux(awIssueOnResponse, cycleTick, awIssueTickVec(axi.b.bits.id))
+        val awToBLatency      = cycleTick - Mux(awIssueOnResponse, cycleTick, awIssueTickVec(axi.b.bits.id(log2Ceil(node.outstanding) - 1, 0)))
         cycleTick := cycleTick + 1.U
         when(axi.ar.fire) {
             arIssueTickVec(axi.ar.bits.id) := cycleTick
         }
-        when(axi.aw.fire) {
+        when(axi.aw.fire && axi.aw.bits.id < node.outstanding.U) {
             awIssueTickVec(axi.aw.bits.id) := cycleTick
         }
 
         ZJPerf.accumulate(
             Seq(
-                ("read_req_cnt", icn.rx.req.get.fire && !isWriteReq),
+                ("read_req_cnt", icn.rx.req.get.fire && !isWriteReq && !isHint),
                 ("write_req_cnt", icn.rx.req.get.fire && isWriteReq),
+                ("zj_prefetchtgt_received", icn.rx.req.get.fire && isHint),
+                ("zj_prefetchtgt_ingress_drop", hintQueue.io.enq.valid && !hintQueue.io.enq.ready),
+                ("zj_prefetchtgt_aw", axi.aw.fire && axi.aw.bits.id === node.outstanding.U),
+                ("zj_prefetchtgt_b", axi.b.fire && axi.b.bits.id === node.outstanding.U),
                 ("zj_axi_rx_req_stall", icn.rx.req.get.valid && !icn.rx.req.get.ready),
                 ("zj_axi_aw_fire", axi.aw.fire),
                 ("zj_axi_aw_stall", axi.aw.valid && !axi.aw.ready),

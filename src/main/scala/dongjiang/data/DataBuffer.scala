@@ -47,6 +47,7 @@ class DataBuffer(powerCtl: Boolean)(implicit p: Parameters) extends DJModule {
 
     val maskRegVec = Reg(Vec(djparam.nrDataBuf, UInt(djparam.BeatByte.W)))
     val replRegVec = Reg(Vec(djparam.nrDataBuf, Bool()))
+    val returnSources = Module(new ReturnDataSourceTable(djparam.nrDataBuf))
 
     val rToCHISftReg = RegInit(0.U(2.W))
     val rToDSSftReg  = RegInit(0.U(2.W))
@@ -123,9 +124,26 @@ class DataBuffer(powerCtl: Boolean)(implicit p: Parameters) extends DJModule {
     toCHIQ.io.enq.valid := rToCHISftReg(0)
     val toChiDBID    = RegEnable(RegEnable(io.readToCHI.bits.dbid, io.readToCHI.fire), rToCHISftReg(1))
     val toChiBeatNum = RegEnable(RegEnable(io.readToCHI.bits.beatNum, io.readToCHI.fire), rToCHISftReg(1))
+    returnSources.io.read := io.readToCHI.bits.dbid
+    returnSources.io.write.valid := io.dsResp.fire || io.fromCHI.fire
+    returnSources.io.write.bits.index := dbid
+    // Existing partial bytes can have a different origin. Without per-byte
+    // provenance, invalidate the label instead of guessing cache or memory.
+    val mixedSource = maskRegVec(dbid).orR && !(io.dsResp.valid && replRegVec(dbid))
+    returnSources.io.write.bits.source := Mux(mixedSource, ReturnDataSource.Unknown.U,
+        Mux(io.dsResp.valid, ReturnDataSource.HomeCache.U,
+            Mux(fromChiOp === CompData, ReturnDataSource.canonical(io.fromCHI.bits.dat.DataSource),
+                Mux(fromChiOp === SnpRespData || fromChiOp === SnpRespDataFwded,
+                    ReturnDataSource.PeerCache.U, ReturnDataSource.Unknown.U))))
+    for (i <- 0 until djparam.nrDataBuf) {
+        returnSources.io.clear(i) := io.clean.valid &&
+            (io.clean.bits.dataVec.asUInt & VecInit(io.clean.bits.dbidVec.map(_ === i.U)).asUInt).orR
+    }
+    val toChiSource = RegEnable(RegEnable(returnSources.io.source, io.readToCHI.fire), rToCHISftReg(1))
     toCHIQ.io.enq.bits.dcid       := RegEnable(RegEnable(io.readToCHI.bits.dcid, io.readToCHI.fire), rToCHISftReg(1))
     toCHIQ.io.enq.bits.beatNum    := toChiBeatNum
     toCHIQ.io.enq.bits.dat        := DontCare
+    toCHIQ.io.enq.bits.dat.DataSource := toChiSource
     toCHIQ.io.enq.bits.dat.BE     := maskRegVec(toChiDBID)
     toCHIQ.io.enq.bits.dat.Data   := datBuf.io.rresp.bits.asUInt
     toCHIQ.io.enq.bits.dat.DataID := Cat(toChiBeatNum, 0.U(1.W)); require(djparam.nrBeat == 2)

@@ -288,6 +288,8 @@ class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
         val wakeup = Valid(new Addr)
 
         val getAddrVec = Vec(3, Flipped(new GetAddr()))
+        val probeAddr = Input(UInt(addrBits.W))
+        val probeHit = Output(Bool())
 
         val alrUsePoS = Output(UInt(log2Ceil(nrPoS + 1).W))
 
@@ -333,6 +335,11 @@ class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     addrVec2.zip(sets.map(_.io.stateVec.map(_.addr))).foreach { case (a, b) => a := b }
     io.getAddrVec.foreach { get => get.result.addr := addrVec2(get.hnIdx.pos.set)(get.hnIdx.pos.way) }
     dontTouch(addrVec2)
+
+    // Unknown replacement tags conservatively conflict with every probe.
+    io.probeHit := sets.flatMap(_.io.stateVec).map(s => s.valid &&
+        (!s.tagVal || s.addr(addrBits - 1, offsetBits) === io.probeAddr(addrBits - 1, offsetBits))
+    ).reduce(_ || _)
 
     io.working := Cat(sets.flatMap(_.io.stateVec.map(_.valid))).orR
 

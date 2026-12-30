@@ -77,14 +77,61 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
     hnx.io.ramPwrCtl.ret        := false.B
     hnx.io.ramPwrCtl.stop       := false.B
 
+    // Request-only hints bypass ordinary HN allocation and never generate CHI RSP/DAT.
+    private val requestChannels = nodes.head.ejects.filter(c => c == "REQ" || (c == "HPR" && hasHprRing))
+    private val hintArb = Module(new Arbiter(new HReqFlit, requestChannels.size))
+    private val hnPrefetchFilterEnabled = WireInit(zjParams.prefetchTgtHnFilter.B)
+    dontTouch(hnPrefetchFilterEnabled)
+    private val hints = Module(new HomePrefetchIngress(new HReqFlit, raw,
+        zjParams.prefetchTgtHnFilter, (h: HReqFlit) => h.Addr))
+    hints.io.in <> hintArb.io.out
+    hnx.io.prefetchProbe <> hints.io.probe
+    private val probeResp = hnx.io.prefetchProbeResp
+    hints.io.filtered.valid := probeResp.valid
+    hints.io.filtered.bits := HomePrefetchProbePolicy.shouldFilter(
+        probeResp.bits.llcHit, probeResp.bits.sfHit, probeResp.bits.busy)
+    cg.io.inbound := inbound || hints.io.pending
+    ZJPerf.accumulate(Seq(
+        ("zj_prefetchtgt_received", hintArb.io.out.fire),
+        ("zj_prefetchtgt_ingress_drop", hints.io.ingressDrop),
+        ("zj_prefetchtgt_probe", hnx.io.prefetchProbe.fire),
+        ("zj_prefetchtgt_filtered_llc", hnPrefetchFilterEnabled && probeResp.valid && probeResp.bits.llcHit),
+        ("zj_prefetchtgt_filtered_sf", hnPrefetchFilterEnabled && probeResp.valid && probeResp.bits.sfHit),
+        ("zj_prefetchtgt_filtered_inflight", hnPrefetchFilterEnabled && probeResp.valid && probeResp.bits.busy),
+        ("zj_prefetchtgt_filter_bypassed", !hnPrefetchFilterEnabled && hintArb.io.out.fire),
+        ("zj_prefetchtgt_forward_drop", hints.io.forwardDrop),
+        ("zj_prefetchtgt_forwarded", hints.io.out.fire)
+    ))
+
     for (chn <- nodes.head.ejects.filterNot(_ == "DBG").filterNot(n => n == "HPR" && !hasHprRing)) {
         val rxSeq = hnxLans.map(_.tx.bundleMap(chn))
+        val incoming = Wire(Decoupled(rxSeq.head.bits.cloneType))
         if (rxSeq.size == 1) {
-            hnx.io.lan.rx.bundleMap(chn) <> rxSeq.head
+            incoming <> rxSeq.head
         } else {
             val arb = ResetRRArbiter(rxSeq.head.bits.cloneType, rxSeq.size)
-            arb.io.in.zip(rxSeq).foreach({ case (a, b) => a <> b })
-            hnx.io.lan.rx.bundleMap(chn) <> arb.io.out
+            arb.io.in.zip(rxSeq).foreach { case (a, b) => a <> b }
+            incoming <> arb.io.out
+        }
+        val homeInput = hnx.io.lan.rx.bundleMap(chn)
+        if (requestChannels.contains(chn)) {
+            val req = incoming.bits.asTypeOf(new RReqFlit)
+            val isHint = req.Opcode === ReqOpcode.PrefetchTgt
+            val hint = hintArb.io.in(requestChannels.indexOf(chn))
+            hint.valid := incoming.valid && isHint
+            hint.bits := 0.U.asTypeOf(new HReqFlit)
+            for ((name, field) <- req.elements) {
+                hint.bits.elements(name) := field
+            }
+            hint.bits.TxnID := 0.U
+            hint.bits.ExpCompAck := false.B
+            hint.bits.ReturnNID.get := 0.U
+            hint.bits.ReturnTxnID.get := 0.U
+            homeInput.valid := incoming.valid && !isHint
+            homeInput.bits := incoming.bits
+            incoming.ready := Mux(isHint, hint.ready, homeInput.ready)
+        } else {
+            homeInput <> incoming
         }
     }
     private val erqTgt = Wire(UInt(niw.W))
@@ -92,7 +139,17 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
     private val mems = zjParams.island.filter(n => n.nodeType == NodeType.S)
     for (chn <- nodes.head.injects.filterNot(_ == "DBG").filterNot(n => n == "HPR" && !hasHprRing)) {
         val txBdSeq = hnxLans.map(_.rx.bundleMap(chn))
-        val txBd    = hnx.io.lan.tx.bundleMap(chn)
+        val homeOutput = hnx.io.lan.tx.bundleMap(chn)
+        val txBd = Wire(Decoupled(homeOutput.bits.cloneType))
+        if (chn == "ERQ") {
+            val hintOutput = Wire(Decoupled(chiselTypeOf(homeOutput.bits)))
+            hintOutput.valid := hints.io.out.valid
+            hintOutput.bits := hints.io.out.bits.asTypeOf(homeOutput.bits)
+            hints.io.out.ready := hintOutput.ready
+            txBd <> HomePrefetchNormalFirst(homeOutput, hintOutput)
+        } else {
+            txBd <> homeOutput
+        }
         val tgt = if (chn == "ERQ" && mems.nonEmpty) {
             val addr     = txBd.bits.asTypeOf(new HReqFlit).Addr.asTypeOf(new ReqAddrBundle)
             val memSelOH = mems.map(m => m.addrCheck(addr, io.ci))
