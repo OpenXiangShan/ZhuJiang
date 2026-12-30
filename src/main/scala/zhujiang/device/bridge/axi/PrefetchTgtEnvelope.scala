@@ -20,6 +20,8 @@ class PrefetchTgtEnvelope(params: AxiParams, outstanding: Int) extends Module {
     val w = Decoupled(new WFlit(params))
     val b = Flipped(Decoupled(new BFlit(params)))
     val working = Output(Bool())
+    val hintOutstanding = Output(Bool())
+    val hintWFire = Output(Bool())
   })
 
   private val hintId = outstanding.U(params.idBits.W)
@@ -82,6 +84,8 @@ class PrefetchTgtEnvelope(params: AxiParams, outstanding: Int) extends Module {
   }
   io.normalW.ready := io.w.ready && wOrder.io.deq.valid && !hintW
   wOrder.io.deq.ready := io.w.fire && io.w.bits._last
+  io.hintOutstanding := hintValid
+  io.hintWFire := io.w.fire && hintW
   when(io.w.fire && hintW) {
     assert(hintValid && !hintWDone)
     hintWDone := true.B

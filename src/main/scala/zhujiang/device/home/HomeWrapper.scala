@@ -147,6 +147,11 @@ class HomeWrapper(nodes: Seq[Node], nrFriends: Int)(implicit p: Parameters) exte
             hintOutput.bits := hints.io.out.bits.asTypeOf(homeOutput.bits)
             hints.io.out.ready := hintOutput.ready
             txBd <> HomePrefetchNormalFirst(homeOutput, hintOutput)
+            ZJPerf.accumulate(Seq(
+                ("hn_normal_hint_conflict", homeOutput.valid && hintOutput.valid),
+                ("hn_normal_blocked_by_prefetchtgt", homeOutput.valid && !homeOutput.ready && hintOutput.fire),
+                ("hn_hint_stall", hintOutput.valid && !hintOutput.ready)
+            ))
         } else {
             txBd <> homeOutput
         }
