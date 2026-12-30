@@ -4,7 +4,7 @@ import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import xs.utils.perf.LogPerfHelper
-import zhujiang.perf.ZJPerf
+import zhujiang.perf.{ZhuJiangLocalPerfBackend, ZJPerf, ZJPerfBackendKey}
 
 class DoubleCounterClockGate(ckenWindow: Int = 7, idleWindow: Int = 7, testctl: Boolean = false)(implicit p: Parameters) extends Module {
     override val desiredName = "DoubleCounterICG"
@@ -22,7 +22,7 @@ class DoubleCounterClockGate(ckenWindow: Int = 7, idleWindow: Int = 7, testctl: 
     private val cken          = RegInit(true.B)
     private val active        = RegInit(false.B)
     private val cg            = Module(new xs.utils.ClockGate)
-    private val perfWake = if (ZJPerf.enabled) {
+    private val perfWake = if (ZJPerf.enabled && (p(ZJPerfBackendKey) eq ZhuJiangLocalPerfBackend)) {
         val ctrl = Module(new LogPerfHelper).io
         ctrl.clean | ctrl.dump
     } else {
