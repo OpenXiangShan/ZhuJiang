@@ -78,7 +78,11 @@ trait HasChiState { this: Bundle =>
     }
 }
 
-class ChiState(dirType: String = "llc") extends Bundle with HasChiState {
+class ChiState(dirType: String = "llc", trackOwner: Boolean = false) extends Bundle with HasChiState {
+    val ownerMPAM = Option.when(trackOwner)(UInt(11.W))
+    def ownerSsqosid: UInt = ownerMPAM.map(_(10, 1)).getOrElse(0.U(10.W))
+    def ownerRcid: UInt = ownerSsqosid(3, 0)
+    def ownerMcid: UInt = ownerSsqosid(9, 4)
     override def stateType: String = dirType
 }
 

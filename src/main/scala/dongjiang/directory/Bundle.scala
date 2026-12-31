@@ -25,7 +25,7 @@ class DirParam(dirType: String)(implicit p: Parameters) extends DJBundle with Ha
 trait HasDirBaseMsg extends DJBundle { this: DJBundle with HasDirParam =>
     val wayOH   = UInt(ways.W)
     val hit     = Bool()
-    val metaVec = Vec(nrMetas, new ChiState(paramType))
+    val metaVec = Vec(nrMetas, new ChiState(paramType, zjParams.enableCBQRI))
 
     def way = OHToUInt(wayOH)
     def meta = metaVec.head

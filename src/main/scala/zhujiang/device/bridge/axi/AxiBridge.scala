@@ -42,8 +42,7 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val awArb = Module(new ConditionVipArbiter(new AXFlit(axiParams), node.outstanding, axSelFunc))
     axi.aw <> awArb.io.out
 
-    private val arArb = Module(new ConditionVipArbiter(new AXFlit(axiParams), node.outstanding, axSelFunc))
-    axi.ar <> arArb.io.out
+    val bandwidth = Option.when(zjParams.enableBandwidth)(IO(new zhujiang.MemoryPort(bew)))
 
     private val dataBuffer              = Module(new AxiDataBuffer(axiParams, node.outstanding, node.outstanding))
     private val dataBufferallocSelector = Module(new DataBufferAllocReqSelector(node.outstanding))
@@ -64,7 +63,6 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
         icnRspArb.io.in(idx).bits          := cm.icn.tx.resp.bits.asTypeOf(icn.tx.resp.get.bits.cloneType)
         cm.icn.tx.resp.ready               := icnRspArb.io.in(idx).ready
         awArb.io.in(idx)                   <> cm.axi.aw
-        arArb.io.in(idx)                   <> cm.axi.ar
         dataBufferallocSelector.io.in(idx) <> cm.dataBufferAlloc.req
         cm.dataBufferAlloc.resp            := dataBufferallocSelector.io.out.fire && dataBufferallocSelector.io.out.bits.idxOH(idx)
         cm
@@ -119,6 +117,74 @@ class AxiBridge(node: Node)(implicit p: Parameters) extends ZJModule {
     private val readDataPipe = Module(new Queue(gen = new DataFlit, entries = 1, pipe = true))
     private val ctrlVec      = VecInit(cms.map(_.io.info.bits))
     private val ctrlSel      = ctrlVec(axi.r.bits.id(log2Ceil(node.outstanding) - 1, 0))
+
+    if (!zjParams.enableBandwidth) {
+        val arArb = Module(new ConditionVipArbiter(new AXFlit(axiParams), node.outstanding, axSelFunc))
+        arArb.io.in.zip(cms).foreach { case (input, machine) => input <> machine.axi.ar }
+        axi.ar <> arArb.io.out
+    } else {
+        val port = bandwidth.get
+        val requests = cms.map(_.axi.ar)
+        val skid = Module(new Queue(new ARFlit(axiParams), 1, flow = true))
+        axi.ar <> skid.io.deq
+        val grant = port.grant
+        val nominations = VecInit((0 to 16).map { group =>
+            val candidates = VecInit(requests.zip(ctrlVec).map { case (request, info) =>
+                val matches = if (group == 16) info.exempt.get
+                              else !info.exempt.get && info.ssqosid.get(3, 0) === group.U
+                request.valid && !request.fire && matches
+            }).asUInt
+            val mask = RegInit(0.U(node.outstanding.W))
+            val choice = RegInit(0.U(node.outstanding.W))
+            val granted = grant.valid && (if (group == 16) grant.bits.urgent
+                                          else !grant.bits.urgent && grant.bits.rcid === group.U)
+            val nextMask = Mux(granted, ~(choice | (choice - 1.U)), mask)
+            val preferred = candidates & nextMask
+            mask := nextMask
+            choice := PriorityEncoderOH(Mux(preferred.orR, preferred, candidates))
+            choice
+        })
+        port.reads := Mux(skid.io.enq.ready, VecInit(nominations.take(16).map(_.orR)).asUInt, 0.U)
+        port.urgent := skid.io.enq.ready && nominations(16).orR
+        val selected = nominations(Mux(grant.bits.urgent, 16.U, grant.bits.rcid))
+        skid.io.enq.bits := Mux1H(selected, requests.map(_.bits))
+        skid.io.enq.valid := grant.valid && selected.orR
+        port.issued := skid.io.enq.fire
+        requests.zipWithIndex.foreach { case (request, index) =>
+            request.ready := port.issued && selected(index)
+            when(request.ready) { assert(request.valid) }
+        }
+        when(grant.valid) {
+            assert(port.issued && PopCount(selected) === 1.U)
+            assert(Mux(grant.bits.urgent, port.urgent, port.reads(grant.bits.rcid)))
+        }
+
+        val events = port.events
+        val writeInfo = ctrlVec(awArb.io.chosen)
+        events.writeReq.valid := axi.aw.fire
+        events.writeReq.bits.txnID := writeInfo.txnId
+        events.writeReq.bits.ssqosid := writeInfo.ssqosid.get
+        val origins = Module(new Queue(new zhujiang.MemoryOrigin, node.outstanding))
+        origins.io.enq.valid := events.writeReq.valid
+        origins.io.enq.bits := events.writeReq.bits
+        origins.io.deq.ready := axi.w.fire && axi.w.bits._last
+        events.write.valid := axi.w.fire && origins.io.deq.valid
+        events.write.bits.txnID := origins.io.deq.bits.txnID
+        events.write.bits.ssqosid := origins.io.deq.bits.ssqosid
+        events.write.bits.bytes := PopCount(axi.w.bits.strb)
+        events.write.bits.exempt := true.B
+
+        val readHit = VecInit(cms.map(_.io.info.valid))(axi.r.bits.id(log2Ceil(node.outstanding) - 1, 0)) &&
+            axi.r.bits.id < node.outstanding.U
+        events.read.valid := axi.r.fire && readHit
+        events.read.bits.txnID := ctrlSel.txnId
+        events.read.bits.ssqosid := ctrlSel.ssqosid.get
+        events.read.bits.bytes := Mux(ctrlSel.size >= log2Ceil(bew).U, bew.U, 1.U << ctrlSel.size)
+        events.read.bits.exempt := ctrlSel.exempt.get
+        events.error := (axi.aw.fire && !origins.io.enq.ready) || (axi.w.fire && !origins.io.deq.valid) ||
+            (axi.r.fire && !readHit)
+        assert(!events.error)
+    }
 
     readDataPipe.io.enq.valid := axi.r.valid
     axi.r.ready               := readDataPipe.io.enq.ready

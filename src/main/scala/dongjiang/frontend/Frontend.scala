@@ -38,6 +38,7 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     val io = IO(new Bundle {
 
         val config  = new DJConfigIO()
+        val admission = Option.when(zjParams.enableCapacity)(Input(new CapacityAdmission(djparam.llcWays)))
         val dirBank = Input(UInt(dirBankBits.W))
 
         val rxReq = Flipped(Decoupled(new ReqFlit(false)))
@@ -88,6 +89,7 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     req2Task.io.config := io.config
     hpr2Task.io.config := io.config
     posTable.io.config := io.config
+    posTable.io.admission.foreach(_ := io.admission.get)
     block.io.config    := io.config
     decode.io.config   := io.config
 
@@ -157,7 +159,7 @@ class Frontend(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
     hprTaskBuf.io.chiTask_s0.ready := true.B
     block.io.chiTask_s0.valid      := Mux(selectReq, reqTaskBuf.io.chiTask_s0.valid, hprTaskBuf.io.chiTask_s0.valid)
     block.io.chiTask_s0.bits       := Mux(selectReq, reqTaskBuf.io.chiTask_s0.bits, hprTaskBuf.io.chiTask_s0.bits)
-    block.io.posBlock_s1           := posTable.io.block_s1
+    block.io.posBlock_s1           := posTable.io.block_s1 || io.admission.map(_.drain).getOrElse(false.B)
     block.io.hnIdx_s1              := posTable.io.hnIdx_s1
 
     pipe.io.enq.valid := block.io.task_s1.valid

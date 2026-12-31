@@ -70,6 +70,15 @@ class Zhujiang(implicit p: Parameters) extends ZJModule with NocIOHelper {
     private val nrHfFrnd = ring.icnHfs.get.map(_.node.friends.size).max
     private val hfDef    = Definition(new HomeWrapper(hfIcnSeq.head._2.map(_.node), nrHfFrnd))
     private val hfDevSeq = Seq.tabulate(hfIcnSeq.size)(_ => Instance(hfDef))
+    val capacity = Option.when(zjParams.enableCapacity)(IO(new dongjiang.CapacityIO(zjParams.djParams, hfDevSeq.size)))
+    capacity.foreach { port =>
+        val homes = hfDevSeq.map(_.io.capacity.get)
+        homes.foreach(_.wayMasks := port.wayMasks)
+        port.events := VecInit(homes.flatMap(_.events))
+        port.occupancy.zipWithIndex.foreach { case (total, mcid) =>
+            total := homes.map(_.occupancy(mcid)).reduce(_ +& _)
+        }
+    }
     for (i <- hfIcnSeq.indices) {
         val devName = hfIcnSeq(i)._2.head.node.deviceName
         val bankId  = hfIcnSeq(i)._1
@@ -127,6 +136,13 @@ class Zhujiang(implicit p: Parameters) extends ZJModule with NocIOHelper {
         iow
     }
     ioWrps.foreach(iow => iow.suggestName(s"iowrp_${iow.icnSeq.head.node.axiDevParams.get.wrapper.toLowerCase}"))
+    val bandwidth = Option.when(zjParams.enableBandwidth) {
+        val ports = ioWrps.flatMap(_.bandwidth)
+        require(ports.nonEmpty)
+        val external = IO(Vec(ports.size, new MemoryPort(bew)))
+        external.zip(ports).foreach { case (outer, inner) => outer <> inner }
+        external
+    }
 
     private val ccnIcnSeq    = ring.icnCcs.get
     private val ccnSocketSeq = ccnIcnSeq.map(icn => placeSocket(icn, Some(icn.node.domainId)))

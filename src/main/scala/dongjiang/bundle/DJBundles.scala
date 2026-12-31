@@ -127,6 +127,10 @@ trait HasDataVec extends DJBundle { this: DJBundle =>
 trait HasChi { this: DJBundle with HasNodeId with HasChiChannel with HasChiOp with HasChiOrderAndExpCompAck with HasChiSnpField with HasDataVec =>
 
     val txnID            = UInt(ChiTxnIdBits.W)
+    val mpam             = Option.when(zjParams.enableCBQRI)(UInt(11.W))
+    def ssqosid: UInt = mpam.map(_(10, 1)).getOrElse(0.U(10.W))
+    def rcid: UInt = ssqosid(3, 0)
+    def mcid: UInt = ssqosid(9, 4)
     val perfIngressCycle = Option.when(ZJPerf.enabled)(UInt(64.W))
     val memAttr          = new MemAttr()
     val size             = UInt(3.W)

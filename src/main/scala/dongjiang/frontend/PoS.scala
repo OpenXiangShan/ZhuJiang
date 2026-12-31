@@ -124,6 +124,7 @@ class PosSet(implicit p: Parameters) extends DJModule {
 
     val io = IO(new Bundle {
         val config  = new DJConfigIO()
+        val admission = Option.when(zjParams.enableCapacity)(Input(new CapacityAdmission(djparam.llcWays)))
         val dirBank = Input(UInt(dirBankBits.W))
         val posSet  = Input(UInt(posSetBits.W))
 
@@ -174,7 +175,15 @@ class PosSet(implicit p: Parameters) extends DJModule {
 
     val matchReqS1_s0 = allocReg_s1.valid & allocTag_s0 === allocReg_s1.bits.Addr.posTag
 
-    val block_s0 = Mux(io.alloc_s0.bits.isSnp, blockSnp_s0, blockReq_s0) | matchReqS1_s0 | lockReg | io.reqPoS.valid
+    val capacityBlock = io.admission.map { policy =>
+        val indexBits = llcSetBits.min(sfSetBits)
+        val index = io.alloc_s0.bits.Addr.llcSet(indexBits - 1, 0)
+        val conflicts = esVec.map(entry => entry.valid && entry.Addr.llcSet(indexBits - 1, 0) === index)
+        val pending = allocReg_s1.valid && allocReg_s1.bits.Addr.llcSet(indexBits - 1, 0) === index
+        policy.drain || PopCount(conflicts :+ pending) >= policy.limit
+    }.getOrElse(false.B)
+    val block_s0 = Mux(io.alloc_s0.bits.isSnp, blockSnp_s0, blockReq_s0) | matchReqS1_s0 | lockReg |
+        io.reqPoS.valid | (capacityBlock && !canNest_s0)
 
     allocReg_s1.valid := io.alloc_s0.valid & !block_s0
     when(io.alloc_s0.valid) {
@@ -270,6 +279,7 @@ class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
 
     val io = IO(new Bundle {
         val config  = new DJConfigIO()
+        val admission = Option.when(zjParams.enableCapacity)(Input(new CapacityAdmission(djparam.llcWays)))
         val dirBank = Input(UInt(dirBankBits.W))
 
         val alloc_s0 = Flipped(Valid(new Addr with HasChiChannel))
@@ -300,6 +310,7 @@ class PosTable(isTop: Boolean = false)(implicit p: Parameters) extends DJModule 
 
     sets.zipWithIndex.foreach { case (set, i) =>
         set.io.config  := io.config
+        set.io.admission.foreach(_ := io.admission.get)
         set.io.dirBank := io.dirBank
         set.io.posSet  := i.U
 

@@ -58,13 +58,18 @@ package object axi {
         def wakeup: Bool = d.wresp && d.rdata
     }
 
-    class AxiCtrlInfo(implicit p: Parameters) extends IcnIoDevCtrlInfoCommon(ioDataBits = 0, withData = false, mem = true)
+    class AxiCtrlInfo(implicit p: Parameters) extends IcnIoDevCtrlInfoCommon(ioDataBits = 0, withData = false, mem = true) {
+        val ssqosid = Option.when(zjParams.enableBandwidth)(UInt(10.W))
+        val exempt  = Option.when(zjParams.enableBandwidth)(Bool())
+    }
 
     class AxiRsEntry(implicit p: Parameters) extends IcnIoDevRsEntryCommon[AxiBridgeCtrlOpVec, AxiCtrlInfo] {
         val state = new AxiBridgeCtrlOpVec
         val info  = new AxiCtrlInfo
         override def enq(req: ReqFlit, valid: Bool): Unit = {
             super.enq(req, valid)
+            info.ssqosid.foreach(_ := req.MPAM(10, 1))
+            info.exempt.foreach(_ := req.exemptRead.get || req.MemAttr(1) || req.Order.orR || !req.fullSize)
             state.bufferAllocated := req.Opcode === ReqOpcode.ReadNoSnp
         }
     }
